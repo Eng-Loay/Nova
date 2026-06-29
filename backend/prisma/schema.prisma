@@ -1,0 +1,1385 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String         @id @default(uuid())
+  email         String         @unique
+  password      String
+  name          String
+  role          UserRole       @default(USER)
+  avatar        String?
+  isActive      Boolean        @default(true)
+  lastLoginAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  companyId     String?
+  phone         String?
+  phoneVerified Boolean        @default(false)
+  activityLogs  ActivityLog[]
+  otpCodes      OtpCode[]
+  refreshTokens RefreshToken[]
+  company       Company?       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([email])
+  @@index([phone])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  token     String   @unique @db.VarChar(500)
+  userId    String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+  @@map("refresh_tokens")
+}
+
+model Company {
+  id                     String                  @id @default(uuid())
+  name                   String
+  slug                   String                  @unique
+  industry               String?
+  description            String?                 @db.Text
+  logo                   String?
+  website                String?
+  email                  String?
+  phone                  String?
+  address                String?                 @db.Text
+  city                   String?
+  country                String?
+  timezone               String                  @default("UTC")
+  businessHours          String?                 @db.LongText
+  openaiApiKey           String?                 @db.VarChar(500)
+  aiModel                String                  @default("gpt-4o-mini")
+  aiTemperature          Float                   @default(0.7)
+  aiMaxTokens            Int                     @default(1024)
+  aiMemoryEnabled        Boolean                 @default(true)
+  systemPrompt           String?                 @db.Text
+  isActive               Boolean                 @default(true)
+  botEnabled             Boolean                 @default(true)
+  knowledgeBaseLimit     Int                     @default(5000)
+  plan                   PlanType                @default(TRIAL)
+  createdAt              DateTime                @default(now())
+  updatedAt              DateTime                @updatedAt
+  wooConnected           Boolean                 @default(false)
+  wooConsumerKey         String?                 @db.VarChar(500)
+  wooConsumerSecret      String?                 @db.VarChar(500)
+  wooLastSync            DateTime?
+  wooStoreUrl            String?                 @db.VarChar(500)
+  botCountry             String?                 @default("EG")
+  botLanguageStyle       String?                 @default("colloquial")
+  botLanguages           String?                 @db.LongText
+  botName                String?                 @default("مساعد أنمكا")
+  botPurpose             String?                 @default("both")
+  messageLimit           Int                     @default(100)
+  messagesUsed           Int                     @default(0)
+  subscriptionEndDate    DateTime?
+  subscriptionId         String?
+  subscriptionStartDate  DateTime?
+  trialEndDate           DateTime?
+  trialStartDate         DateTime                @default(now())
+  voiceEnabled           Boolean                 @default(false)
+  activeVoiceCloneId     String?
+  externalApiUrl         String?                 @db.VarChar(500)
+  externalApiKey         String?                 @db.VarChar(500)
+  hideSubscriptions      Boolean                 @default(false)
+  shippingSettings       String?                 @db.LongText // JSON: { type: 'fixed'|'governorate', fixedPrice, governorates: [{name, price}], defaultPrice }
+  // New AI Settings Fields
+  businessType           String? // ecommerce, services, academy
+  businessCategory       String? // subcategory based on businessType
+  botGoalType            String? // sales, support
+  botDescription         String?                 @db.Text
+  isAIConfigured         Boolean                 @default(false)
+  enableAudioReceive     Boolean                 @default(true)
+  enableSpeechToText     Boolean                 @default(true)
+  enableAudioResponses   Boolean                 @default(true)
+  activityLogs           ActivityLog[]
+  channels               Channel[]
+  conversations          Conversation[]
+  invoices               Invoice[]
+  knowledgeBase          KnowledgeBase[]
+  companyKnowledge       CompanyKnowledge[]
+  responseCache          ResponseCache[]
+  notifications          Notification[]
+  orders                 Order[]
+  products               Product[]
+  subscriptions          Subscription[]
+  users                  User[]
+  webhooks               Webhook[]
+  orderStatusMessages    OrderStatusMessage[]
+  voiceClones            VoiceClone[]
+  messageTemplates       MessageTemplate[]
+  welcomeMessage         WelcomeMessage?
+  websiteSettings        WebsiteSettings?
+  paymobPaymentConfig    PaymobPaymentConfig?
+  fawaterakPaymentConfig FawaterakPaymentConfig?
+
+  @@index([slug])
+  @@map("companies")
+}
+
+model SubscriptionPlan {
+  id                 String         @id @default(uuid())
+  name               String         @unique
+  nameAr             String
+  description        String?        @db.Text
+  descriptionAr      String?        @db.Text
+  price              Decimal        @db.Decimal(10, 2)
+  currency           String         @default("EGP")
+  billingCycle       BillingCycle   @default(YEARLY)
+  messageLimit       Int
+  features           String?        @db.LongText
+  whatsappEnabled    Boolean        @default(true)
+  facebookEnabled    Boolean        @default(true)
+  webChatEnabled     Boolean        @default(true)
+  apiEnabled         Boolean        @default(false)
+  basicDashboard     Boolean        @default(true)
+  advancedDashboard  Boolean        @default(false)
+  basicTraining      Boolean        @default(true)
+  unlimitedTraining  Boolean        @default(false)
+  customModelTuning  Boolean        @default(false)
+  webhooksEnabled    Boolean        @default(false)
+  woocommerceEnabled Boolean        @default(false)
+  adminRoles         Boolean        @default(false)
+  multiAgents        Boolean        @default(false)
+  slaSupport         Boolean        @default(false)
+  advancedAI         Boolean        @default(false)
+  ecommerceEnabled   Boolean        @default(false) // E-commerce store feature
+  allowedUserTypes   String? // 'all', 'ai', 'ecommerce' - null means 'all'
+  supportLevel       SupportLevel   @default(EMAIL)
+  isActive           Boolean        @default(true)
+  sortOrder          Int            @default(0)
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
+  discount           Decimal?       @db.Decimal(5, 2)
+  isPopular          Boolean        @default(false)
+  originalPrice      Decimal?       @db.Decimal(10, 2)
+  productLimit       Int? // Limit for products (null = unlimited)
+  orderLimit         Int? // Monthly order limit (null = unlimited)
+  trialDays          Int? // Trial period in days (null = no trial)
+  subscriptions      Subscription[]
+
+  @@map("subscription_plans")
+}
+
+model Subscription {
+  id            String             @id @default(uuid())
+  companyId     String
+  planId        String
+  status        SubscriptionStatus @default(ACTIVE)
+  startDate     DateTime           @default(now())
+  endDate       DateTime
+  amount        Decimal            @db.Decimal(10, 2)
+  currency      String             @default("EGP")
+  paymentMethod String?
+  paymentId     String?
+  autoRenew     Boolean            @default(true)
+  cancelledAt   DateTime?
+  cancelReason  String?            @db.Text
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+  company       Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  plan          SubscriptionPlan   @relation(fields: [planId], references: [id])
+
+  @@index([companyId])
+  @@index([planId])
+  @@index([status])
+  @@map("subscriptions")
+}
+
+model Invoice {
+  id            String        @id @default(uuid())
+  companyId     String
+  invoiceNumber String        @unique
+  amount        Decimal       @db.Decimal(10, 2)
+  currency      String        @default("EGP")
+  status        InvoiceStatus @default(PENDING)
+  paymentMethod String?
+  paymentId     String?
+  paidAt        DateTime?
+  items         String?       @db.LongText
+  dueDate       DateTime
+  issuedAt      DateTime      @default(now())
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  company       Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([status])
+  @@map("invoices")
+}
+
+model KnowledgeBase {
+  id               String             @id @default(uuid())
+  companyId        String
+  title            String
+  content          String             @db.LongText
+  category         String?
+  tags             String?            @db.Text
+  priority         Int                @default(0)
+  isActive         Boolean            @default(true)
+  imageUrl         String?            @db.VarChar(500)
+  sendImageToUsers Boolean            @default(false)
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  lastOrganizedAt  DateTime?
+  organizedContent String?            @db.LongText
+  company          Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  chunks           CompanyKnowledge[]
+
+  @@index([companyId])
+  @@index([category])
+  @@map("knowledge_base")
+}
+
+// RAG: Chunked Knowledge Base with Embeddings
+model CompanyKnowledge {
+  id              String         @id @default(uuid())
+  companyId       String
+  knowledgeBaseId String?
+  chunk           String         @db.Text
+  chunkIndex      Int            @default(0)
+  wordCount       Int            @default(0)
+  embeddingVector String?        @db.LongText // JSON array of floats
+  embeddingModel  String?        @default("text-embedding-3-small")
+  metadata        String?        @db.LongText // JSON: category, tags, source, etc.
+  isActive        Boolean        @default(true)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  company         Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  knowledgeBase   KnowledgeBase? @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([knowledgeBaseId])
+  @@map("company_knowledge")
+}
+
+// Response Cache for reducing API calls
+model ResponseCache {
+  id           String   @id @default(uuid())
+  companyId    String
+  questionHash String   @db.VarChar(64) // SHA-256 hash of normalized question
+  question     String   @db.Text
+  answer       String   @db.Text
+  chunkIds     String?  @db.Text // JSON array of chunk IDs used
+  tokensUsed   Int      @default(0)
+  hitCount     Int      @default(1)
+  lastHitAt    DateTime @default(now())
+  expiresAt    DateTime
+  createdAt    DateTime @default(now())
+  company      Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, questionHash])
+  @@index([companyId])
+  @@index([questionHash])
+  @@index([expiresAt])
+  @@map("response_cache")
+}
+
+model Conversation {
+  id             String             @id @default(uuid())
+  companyId      String
+  userIdentifier String
+  userName       String?
+  userEmail      String?
+  userPhone      String?
+  userMeta       String?            @db.LongText
+  channelType    ChannelType        @default(WEB)
+  channelId      String?
+  status         ConversationStatus @default(ACTIVE)
+  isResolved     Boolean            @default(false)
+  lastMessageAt  DateTime           @default(now())
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  orderId        String?
+  company        Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  order          Order?             @relation(fields: [orderId], references: [id])
+  messages       Message[]
+  state          ConversationState?
+
+  @@index([companyId])
+  @@index([userIdentifier])
+  @@index([channelType])
+  @@index([orderId])
+  @@map("conversations")
+}
+
+// Conversation State for order flow management
+model ConversationState {
+  id             String @id @default(uuid())
+  conversationId String @unique
+  companyId      String
+  userIdentifier String
+  channelType    String
+
+  // Order state
+  orderStatus         String  @default("NONE") // NONE, COLLECTING, PENDING_CONFIRMATION, CONFIRMED, COMPLETED
+  orderItems          String? @db.LongText // JSON array of items
+  orderImages         String? @db.LongText // JSON array of image URLs
+  pendingConfirmation Boolean @default(false)
+
+  // Cached customer details (for reuse across orders)
+  cachedCustomerName    String?
+  cachedCustomerPhone   String?
+  cachedCustomerEmail   String?
+  cachedCustomerAddress String? @db.Text
+
+  // Active order reference
+  activeOrderId String?
+
+  // Last interaction tracking
+  lastInteraction    DateTime @default(now())
+  lastMessageContent String?  @db.Text
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([userIdentifier])
+  @@index([channelType])
+  @@index([activeOrderId])
+  @@map("conversation_states")
+}
+
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  role           MessageRole
+  content        String       @db.Text
+  metadata       String?      @db.LongText
+  tokens         Int?
+  createdAt      DateTime     @default(now())
+  isVoice        Boolean      @default(false)
+  transcription  String?      @db.Text
+  voiceDuration  Int?
+  voiceUrl       String?      @db.VarChar(500)
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@index([createdAt])
+  @@map("messages")
+}
+
+model Order {
+  id              String         @id @default(uuid())
+  companyId       String
+  orderNumber     String         @unique
+  customerName    String?
+  customerEmail   String?
+  customerPhone   String?
+  customerAddress String?        @db.Text
+  items           String         @db.LongText
+  customerImages  String?        @db.LongText // JSON array of image URLs sent by customer
+  subtotal        Decimal        @db.Decimal(10, 2)
+  tax             Decimal        @default(0.00) @db.Decimal(10, 2)
+  shipping        Decimal        @default(0.00) @db.Decimal(10, 2)
+  total           Decimal        @db.Decimal(10, 2)
+  currency        String         @default("EGP")
+  status          OrderStatus    @default(PENDING)
+  channelType     String? // WHATSAPP, FACEBOOK, WEB
+  userIdentifier  String? // Phone or sender ID for cross-session tracking
+  notes           String?        @db.Text
+  metadata        String?        @db.LongText
+  confirmedAt     DateTime? // When customer explicitly confirmed
+  completedAt     DateTime? // When order was marked complete
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  conversations   Conversation[]
+  company         Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([status])
+  @@index([customerPhone])
+  @@index([userIdentifier])
+  @@map("orders")
+}
+
+model OrderStatusMessage {
+  id        String      @id @default(uuid())
+  companyId String
+  status    OrderStatus
+  message   String      @db.Text
+  isActive  Boolean     @default(true)
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  company   Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, status])
+  @@index([companyId])
+  @@index([status])
+  @@map("order_status_messages")
+}
+
+model Channel {
+  id            String        @id @default(uuid())
+  companyId     String
+  type          ChannelType
+  name          String
+  accessToken   String?       @db.VarChar(1000)
+  refreshToken  String?       @db.VarChar(1000)
+  phoneNumber   String?
+  pageId        String?
+  webhookSecret String?
+  qrCode        String?       @db.Text
+  sessionData   String?       @db.LongText
+  status        ChannelStatus @default(DISCONNECTED)
+  lastActiveAt  DateTime?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  appId         String?
+  appSecret     String?
+  verifyToken   String?
+  company       Company       @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, type])
+  @@index([companyId])
+  @@map("channels")
+}
+
+model Product {
+  id            String   @id @default(uuid())
+  companyId     String
+  externalId    String
+  title         String
+  description   String?  @db.Text
+  price         Decimal  @db.Decimal(10, 2)
+  currency      String   @default("EGP")
+  image         String?
+  category      String?
+  sizes         String?  @db.Text // JSON array of sizes
+  inStock       Boolean  @default(true)
+  freeShipping  Boolean  @default(false) // If true, no shipping cost for this product
+  metadata      String?  @db.LongText
+  extraFeatures String?  @db.LongText // JSON array of extra features/services
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, externalId])
+  @@index([companyId])
+  @@index([category])
+  @@map("products")
+}
+
+model Webhook {
+  id        String   @id @default(uuid())
+  companyId String
+  url       String
+  events    String   @db.LongText
+  secret    String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("webhooks")
+}
+
+model Notification {
+  id           String           @id @default(uuid())
+  companyId    String
+  type         NotificationType
+  title        String
+  titleAr      String
+  message      String           @db.Text
+  messageAr    String           @db.Text
+  isRead       Boolean          @default(false)
+  readAt       DateTime?
+  actionUrl    String?
+  actionText   String?
+  actionTextAr String?
+  metadata     String?          @db.LongText
+  createdAt    DateTime         @default(now())
+  company      Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([type])
+  @@index([isRead])
+  @@map("notifications")
+}
+
+model SmsLog {
+  id           String    @id @default(uuid())
+  companyId    String?
+  phone        String
+  message      String    @db.Text
+  type         String
+  status       String
+  response     String?   @db.LongText
+  retryCount   Int       @default(0)
+  lastRetryAt  DateTime?
+  errorMessage String?   @db.Text
+  createdAt    DateTime  @default(now())
+
+  @@index([companyId])
+  @@index([phone])
+  @@index([status])
+  @@map("sms_logs")
+}
+
+// Message Delivery Log for tracking bot messages to users
+model MessageDeliveryLog {
+  id             String    @id @default(uuid())
+  companyId      String
+  conversationId String?
+  channelType    String // WHATSAPP, FACEBOOK, WEB
+  recipientId    String // Phone number or sender ID
+  messageContent String    @db.Text
+  messageType    String    @default("TEXT") // TEXT, IMAGE, AUDIO, ORDER_CONFIRMATION
+  status         String    @default("PENDING") // PENDING, SENT, DELIVERED, FAILED, RETRY
+  retryCount     Int       @default(0)
+  maxRetries     Int       @default(3)
+  lastRetryAt    DateTime?
+  errorMessage   String?   @db.Text
+  errorCode      String?
+  deliveredAt    DateTime?
+  metadata       String?   @db.LongText
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([companyId])
+  @@index([conversationId])
+  @@index([channelType])
+  @@index([status])
+  @@index([recipientId])
+  @@map("message_delivery_logs")
+}
+
+model ActivityLog {
+  id        String   @id @default(uuid())
+  userId    String?
+  companyId String?
+  action    String
+  entity    String
+  entityId  String?
+  details   String?  @db.LongText
+  ipAddress String?
+  userAgent String?  @db.Text
+  createdAt DateTime @default(now())
+  company   Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user      User?    @relation(fields: [userId], references: [id])
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([action])
+  @@index([createdAt])
+  @@map("activity_logs")
+}
+
+model OtpCode {
+  id        String   @id @default(uuid())
+  userId    String?
+  phone     String
+  code      String
+  type      OtpType  @default(PHONE_VERIFY)
+  isUsed    Boolean  @default(false)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([phone])
+  @@index([code])
+  @@index([userId], map: "otp_codes_userId_fkey")
+  @@map("otp_codes")
+}
+
+model VoiceClone {
+  id             String   @id @default(uuid())
+  companyId      String
+  name           String?
+  voiceSampleUrl String?  @db.VarChar(500)
+  voiceModelId   String?  @db.VarChar(500) // OpenAI voice model ID after cloning
+  isActive       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  company        Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([isActive])
+  @@map("voice_clones")
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  ADMIN
+  SALES
+  USER
+}
+
+enum PlanType {
+  FREE
+  TRIAL
+  STARTER
+  BASIC
+  PROFESSIONAL
+  PRO
+  ENTERPRISE
+}
+
+enum BillingCycle {
+  MONTHLY
+  YEARLY
+}
+
+enum SupportLevel {
+  EMAIL
+  VIP
+  DEDICATED
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  EXPIRED
+  CANCELLED
+  PENDING
+}
+
+enum InvoiceStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+enum ChannelType {
+  WEB
+  WHATSAPP
+  FACEBOOK
+  INSTAGRAM
+  TELEGRAM
+  API
+}
+
+enum ConversationStatus {
+  ACTIVE
+  CLOSED
+  ARCHIVED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum OrderStatus {
+  PENDING
+  PROCESSING
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum ChannelStatus {
+  CONNECTED
+  DISCONNECTED
+  CONNECTING
+  ERROR
+}
+
+enum NotificationType {
+  WELCOME
+  TRIAL_STARTED
+  TRIAL_ENDING
+  TRIAL_ENDED
+  SUBSCRIPTION_RENEWED
+  SUBSCRIPTION_EXPIRING
+  SUBSCRIPTION_EXPIRED
+  MESSAGE_LIMIT_WARNING
+  MESSAGE_LIMIT_REACHED
+  PAYMENT_SUCCESS
+  PAYMENT_FAILED
+  SYSTEM
+}
+
+enum OtpType {
+  PHONE_VERIFY
+  PASSWORD_RESET
+  LOGIN
+}
+
+enum MessageTemplateType {
+  WELCOME // Welcome message when user starts conversation
+  ORDER_CONFIRMATION // Order confirmation message
+  PAYMENT_SUCCESS // Payment successful message
+  PAYMENT_FAILED // Payment failed message
+  SHIPPING_UPDATE // Shipping status update
+  DELIVERY_CONFIRMATION // Order delivered
+  SUBSCRIPTION_RENEWAL // Subscription renewed
+  SUBSCRIPTION_EXPIRY // Subscription expiring soon
+  TRIAL_ENDING // Trial ending soon
+  CUSTOM // Custom template
+}
+
+enum MessageChannel {
+  EMAIL
+  SMS
+  WHATSAPP
+  FACEBOOK
+  ALL
+}
+
+model MessageTemplate {
+  id        String              @id @default(uuid())
+  name      String // Template name
+  nameAr    String? // Arabic name
+  type      MessageTemplateType // Template type
+  channel   MessageChannel      @default(ALL) // Which channel to use
+  subject   String? // Email subject (for email only)
+  subjectAr String? // Arabic email subject
+  content   String              @db.LongText // Message content with variables
+  contentAr String?             @db.LongText // Arabic message content
+  variables String?             @db.LongText // JSON array of available variables
+  isActive  Boolean             @default(true)
+  isDefault Boolean             @default(false) // Is this the default template for this type
+  sendDelay Int                 @default(0) // Delay in seconds before sending
+  companyId String? // Null for global templates (super admin)
+  createdBy String? // User ID who created this
+  createdAt DateTime            @default(now())
+  updatedAt DateTime            @updatedAt
+  company   Company?            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([type])
+  @@index([channel])
+  @@index([isActive])
+  @@map("message_templates")
+}
+
+// ===========================================
+// Bot Identity Settings
+// ===========================================
+model BotIdentity {
+  id             String   @id @default(uuid())
+  companyId      String   @unique
+  botName        String?
+  botDescription String?  @db.Text
+  botGoal        String?  @db.Text
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("bot_identity")
+}
+
+// ===========================================
+// Bot Language Settings
+// ===========================================
+model BotLanguages {
+  id                 String   @id @default(uuid())
+  companyId          String   @unique
+  supportedLanguages String?  @db.LongText // JSON array
+  languageStyle      String   @default("ammeya") // 'fusha' or 'ammeya'
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@map("bot_languages")
+}
+
+// ===========================================
+// Bot Audio Settings
+// ===========================================
+model BotAudioSettings {
+  id                   String   @id @default(uuid())
+  companyId            String   @unique
+  enableAudioReceive   Boolean  @default(false)
+  enableSpeechToText   Boolean  @default(false)
+  enableAudioResponses Boolean  @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@map("bot_audio_settings")
+}
+
+// ===========================================
+// Product Categories
+// ===========================================
+model ProductCategory {
+  id            String   @id @default(uuid())
+  companyId     String
+  name          String
+  nameAr        String?
+  nameEn        String?
+  slug          String
+  description   String?  @db.Text
+  descriptionAr String?  @db.Text
+  descriptionEn String?  @db.Text
+  icon          String?
+  isActive      Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([companyId, slug])
+  @@index([companyId])
+  @@map("product_categories")
+}
+
+// ===========================================
+// Website Settings (for company websites)
+// ===========================================
+model WebsiteSettings {
+  id        String @id @default(uuid())
+  companyId String @unique
+
+  // Template & Theme
+  template       String @default("modern")
+  primaryColor   String @default("#3B82F6")
+  secondaryColor String @default("#10B981")
+  accentColor    String @default("#F59E0B")
+  themeMode      String @default("light") // light, dark, auto
+  headingFont    String @default("Cairo")
+  bodyFont       String @default("Cairo")
+
+  // Hero Section
+  heroTitleAr      String?
+  heroTitleEn      String?
+  heroSubtitleAr   String?
+  heroSubtitleEn   String?
+  heroButtonTextAr String?
+  heroButtonTextEn String?
+  heroButtonUrl    String?
+  heroImage        String? @db.VarChar(500)
+
+  // Features Section (JSON array)
+  features String? @db.LongText
+
+  // About Preview Section (on home page)
+  aboutTitleAr String?
+  aboutTitleEn String?
+  aboutTextAr  String? @db.Text
+  aboutTextEn  String? @db.Text
+
+  // CTA Section
+  ctaTitleAr      String?
+  ctaTitleEn      String?
+  ctaTextAr       String? @db.Text
+  ctaTextEn       String? @db.Text
+  ctaButtonTextAr String?
+  ctaButtonTextEn String?
+  ctaButtonUrl    String?
+
+  // About Page
+  aboutPageTitleAr   String?
+  aboutPageTitleEn   String?
+  aboutPageContentAr String? @db.LongText
+  aboutPageContentEn String? @db.LongText
+  aboutPageImages    String? @db.LongText // JSON array of image URLs
+
+  // Contact Page
+  contactPhone     String?
+  contactEmail     String?
+  contactAddress   String? @db.Text
+  contactAddressAr String? @db.Text
+  contactAddressEn String? @db.Text
+  businessHours    String? @db.LongText // JSON object
+  socialLinks      String? @db.LongText // JSON object
+  googleMapsUrl    String? @db.VarChar(1000)
+  googleMapsEmbed  String? @db.Text
+
+  // SEO Settings
+  metaTitleAr       String?
+  metaTitleEn       String?
+  metaDescriptionAr String? @db.Text
+  metaDescriptionEn String? @db.Text
+  favicon           String? @db.VarChar(500)
+
+  // Footer
+  footerTextAr String? @db.Text
+  footerTextEn String? @db.Text
+
+  // Status
+  isEnabled   Boolean @default(true)
+  isPublished Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("website_settings")
+}
+
+// ===========================================
+// Admin Notifications (for sending to users)
+// ===========================================
+model AdminNotification {
+  id          String                 @id @default(uuid())
+  title       String
+  titleAr     String?
+  message     String                 @db.Text
+  messageAr   String?                @db.Text
+  type        AdminNotificationType  @default(INTERNAL)
+  status      NotificationSendStatus @default(PENDING)
+  recipientId String? // User ID (null for broadcast)
+  sentAt      DateTime?
+  sentBy      String? // Admin user ID
+  metadata    String?                @db.LongText
+  createdAt   DateTime               @default(now())
+  updatedAt   DateTime               @updatedAt
+
+  @@index([recipientId])
+  @@index([type])
+  @@index([status])
+  @@map("admin_notifications")
+}
+
+// ===========================================
+// Notification Templates (Admin configurable)
+// ===========================================
+model NotificationTemplate {
+  id          String              @id @default(uuid())
+  key         String              @unique // welcome, plan_activated, etc.
+  name        String
+  nameAr      String?
+  subject     String?
+  subjectAr   String?
+  content     String              @db.LongText
+  contentAr   String?             @db.LongText
+  channel     NotificationChannel @default(INTERNAL)
+  isActive    Boolean             @default(true)
+  isAutomatic Boolean             @default(true) // Auto-send on trigger
+  trigger     String? // signup, plan_purchase, etc.
+  variables   String?             @db.LongText // Available variables
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  @@index([key])
+  @@index([channel])
+  @@index([isActive])
+  @@map("notification_templates")
+}
+
+// ===========================================
+// SMS Balance Tracking
+// ===========================================
+model SmsBalance {
+  id            String    @id @default(uuid())
+  balance       Int       @default(0)
+  currency      String    @default("EGP")
+  lastCheckedAt DateTime?
+  provider      String    @default("smsmisr")
+  providerData  String?   @db.LongText
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@map("sms_balance")
+}
+
+// ===========================================
+// Order Images (customer sent images)
+// ===========================================
+model OrderImage {
+  id        String   @id @default(uuid())
+  orderId   String
+  path      String   @db.VarChar(500)
+  type      String   @default("customer") // customer, product
+  metadata  String?  @db.LongText
+  createdAt DateTime @default(now())
+
+  @@index([orderId])
+  @@map("order_images")
+}
+
+// ===========================================
+// WhatsApp Sessions (for pooling)
+// ===========================================
+model WhatsAppSession {
+  id           String                @id @default(uuid())
+  userId       String?
+  companyId    String?
+  sessionId    String                @unique
+  status       WhatsAppSessionStatus @default(DISCONNECTED)
+  phoneNumber  String?
+  memory       Int                   @default(0) // Memory usage in MB
+  lastSeen     DateTime?
+  errorMessage String?               @db.Text
+  metadata     String?               @db.LongText
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([status])
+  @@map("whatsapp_sessions")
+}
+
+// ===========================================
+// Free Trial Settings
+// ===========================================
+model FreeTrialSettings {
+  id            String   @id @default(uuid())
+  trialDays     Int      @default(2)
+  trialMessages Int      @default(100)
+  allowWhatsApp Boolean  @default(true)
+  allowFacebook Boolean  @default(false)
+  allowWebChat  Boolean  @default(true)
+  allowVoice    Boolean  @default(false)
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@map("free_trial_settings")
+}
+
+// ===========================================
+// Email Templates (styled with website colors)
+// ===========================================
+model EmailTemplate {
+  id           String   @id @default(uuid())
+  key          String   @unique // welcome, password_reset, etc.
+  name         String
+  subject      String
+  subjectAr    String?
+  htmlContent  String   @db.LongText
+  textContent  String?  @db.LongText
+  variables    String?  @db.LongText // JSON array
+  primaryColor String   @default("#3B82F6")
+  logoUrl      String?  @db.VarChar(500)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([key])
+  @@map("email_templates")
+}
+
+// ===========================================
+// Client Settings (per company)
+// ===========================================
+model ClientSettings {
+  id                 String   @id @default(uuid())
+  companyId          String   @unique
+  allowGroupMessages Boolean  @default(false)
+  storeSlug          String?  @unique // for public store page
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([companyId])
+  @@map("client_settings")
+}
+
+// ===========================================
+// Paymob Payment Configuration (per company)
+// ===========================================
+model PaymobPaymentConfig {
+  id            String   @id @default(uuid())
+  companyId     String   @unique
+  apiKey        String?  @db.VarChar(500)
+  secretKey     String?  @db.VarChar(500)
+  publicKey     String?  @db.VarChar(500)
+  integrationId String?  @db.VarChar(100)
+  iframeId      String?  @db.VarChar(50)   // PayMob iframe ID for embedded payment (e.g. 830559)
+  environment   String   @default("test") // test or live
+  isActive      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  company       Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("paymob_payment_configs")
+}
+
+// ===========================================
+// Fawaterak Payment Configuration (per company)
+// ===========================================
+model FawaterakPaymentConfig {
+  id          String   @id @default(uuid())
+  companyId   String   @unique
+  apiKey      String?  @db.VarChar(500)
+  vendorKey   String?  @db.VarChar(500)
+  providerKey String?  @default("FAWATERAK.20134") @db.VarChar(100)
+  environment String   @default("live") // test or live
+  isActive    Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  company     Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("fawaterak_payment_configs")
+}
+
+// ===========================================
+// Enums for new models
+// ===========================================
+enum AdminNotificationType {
+  INTERNAL
+  EMAIL
+  SMS
+  PUSH
+}
+
+enum NotificationSendStatus {
+  PENDING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+enum NotificationChannel {
+  INTERNAL
+  EMAIL
+  SMS
+  WHATSAPP
+  FACEBOOK
+  ALL
+}
+
+enum WhatsAppSessionStatus {
+  CONNECTED
+  DISCONNECTED
+  CONNECTING
+  ERROR
+  FROZEN
+}
+
+// ===========================================
+// Push Notification Subscriptions
+// ===========================================
+model PushSubscription {
+  id         String    @id @default(uuid())
+  userId     String
+  companyId  String?
+  endpoint   String    @unique @db.VarChar(500)
+  p256dh     String    @db.VarChar(500)
+  auth       String    @db.VarChar(500)
+  userAgent  String?   @db.Text
+  isActive   Boolean   @default(true)
+  lastUsedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([isActive])
+  @@map("push_subscriptions")
+}
+
+// ===========================================
+// Push Notification Logs (for tracking sent broadcasts)
+// ===========================================
+model PushNotificationLog {
+  id               String    @id @default(uuid())
+  title            String
+  titleAr          String?
+  body             String    @db.Text
+  bodyAr           String?   @db.Text
+  icon             String?   @db.VarChar(500)
+  url              String?   @db.VarChar(500)
+  targetType       String    @default("all") // all, company, user
+  targetId         String? // companyId or userId depending on targetType
+  totalSubscribers Int       @default(0) // Total active subscriptions at time of send
+  totalSent        Int       @default(0) // Successfully sent
+  totalFailed      Int       @default(0) // Failed to send
+  status           String    @default("pending") // pending, sending, completed, failed
+  sentBy           String? // Admin userId who sent
+  metadata         String?   @db.LongText
+  startedAt        DateTime?
+  completedAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([targetType])
+  @@index([status])
+  @@index([sentBy])
+  @@index([createdAt])
+  @@map("push_notification_logs")
+}
+
+// ===========================================
+// Welcome Message (sent at conversation start)
+// ===========================================
+model WelcomeMessage {
+  id        String   @id @default(uuid())
+  companyId String   @unique
+  message   String   @db.LongText
+  imageUrl  String?  @db.VarChar(500)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@map("welcome_messages")
+}
+
+// ===========================================
+// Admin Leads (Trial Users)
+// ===========================================
+model Lead {
+  id             String     @id @default(uuid())
+  userId         String     @unique
+  companyId      String?
+  name           String
+  email          String
+  phone          String?
+  companyName    String?
+  status         LeadStatus @default(NEW)
+  notes          String?    @db.Text
+  source         String?    @default("signup") // signup, referral, etc.
+  convertedAt    DateTime?
+  subscriptionId String?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  @@index([userId])
+  @@index([companyId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("leads")
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  CONVERTED
+  LOST
+}
+
+// ===========================================
+// Website Visitors Tracking
+// ===========================================
+model Visitor {
+  id         String   @id @default(uuid())
+  sessionId  String   @db.VarChar(255)
+  ipAddress  String?  @db.VarChar(45)
+  userAgent  String?  @db.Text
+  referer    String?  @db.VarChar(500)
+  path       String?  @db.VarChar(500)
+  country    String?  @db.VarChar(100)
+  city       String?  @db.VarChar(100)
+  device     String?  @db.VarChar(50) // desktop, mobile, tablet
+  browser    String?  @db.VarChar(100)
+  os         String?  @db.VarChar(100)
+  isActive   Boolean  @default(true) // true if currently on site
+  lastSeenAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([sessionId])
+  @@index([ipAddress])
+  @@index([isActive])
+  @@index([lastSeenAt])
+  @@index([createdAt])
+  @@map("visitors")
+}
+
+// ===========================================
+// Facebook Comment Automation Settings
+// ===========================================
+model CommentAutomation {
+  id        String  @id @default(uuid())
+  companyId String  @unique
+  isEnabled Boolean @default(false)
+
+  // Public reply settings
+  publicReplyEnabled Boolean @default(true)
+  publicReplyText    String  @db.Text // The fixed reply text for comments
+
+  // Private message settings
+  privateMessageEnabled Boolean @default(true)
+  privateMessageText    String  @db.Text // The private message text
+
+  // Delay settings (in seconds)
+  replyDelay   Int @default(5) // Delay before replying
+  messageDelay Int @default(10) // Delay before sending private message
+
+  // Filter settings
+  onlyTopLevelComments Boolean @default(true) // Only reply to top-level comments
+  ignorePageComments   Boolean @default(true) // Ignore comments from the Page itself
+
+  // Webhook subscription status
+  webhookSubscribed Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([companyId])
+  @@index([isEnabled])
+  @@map("comment_automation")
+}
+
+// ===========================================
+// Processed Facebook Comments (to prevent duplicates)
+// ===========================================
+model ProcessedComment {
+  id            String  @id @default(uuid())
+  companyId     String
+  commentId     String  @unique // Facebook comment ID
+  postId        String // Facebook post ID
+  pageId        String // Facebook page ID
+  commenterId   String // Facebook user ID who commented
+  commenterName String? // Name of the commenter
+  commentText   String? @db.Text // The comment text
+
+  // Action status
+  publicReplied   Boolean @default(false)
+  publicReplyId   String? // Facebook ID of our reply
+  privateMessaged Boolean @default(false)
+  messageId       String? // Facebook message ID
+
+  // Error tracking
+  publicReplyError    String? @db.Text
+  privateMessageError String? @db.Text
+
+  // Timestamps
+  commentedAt DateTime? // When the original comment was made
+  repliedAt   DateTime? // When we replied publicly
+  messagedAt  DateTime? // When we sent private message
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([companyId])
+  @@index([commentId])
+  @@index([postId])
+  @@index([pageId])
+  @@index([commenterId])
+  @@index([createdAt])
+  @@map("processed_comments")
+}
+
+// ===========================================
+// Post-Specific Comment Replies
+// ===========================================
+// Custom replies for specific Facebook posts
+model PostCommentReply {
+  id        String  @id @default(uuid())
+  companyId String
+  postId    String // Facebook post ID
+  postUrl   String? @db.Text // URL of the post for reference
+  postTitle String? // Title/description to identify the post
+
+  // Custom reply for this post
+  publicReplyText    String @db.Text // Custom public reply for this post
+  privateMessageText String @db.Text // Custom private message for this post
+
+  // Optional: keywords to match in comments
+  keywords String? @db.Text // JSON array of keywords
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([companyId, postId])
+  @@index([companyId])
+  @@index([postId])
+  @@index([isActive])
+  @@map("post_comment_replies")
+}

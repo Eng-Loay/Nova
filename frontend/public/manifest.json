@@ -1,0 +1,66 @@
+{
+  "name": "Nova - AI Voice Assistant",
+  "short_name": "Nova",
+  "description": "Nova — AI voice assistant SaaS for restaurants and retail shops. مساعد صوتي ذكي للمطاعم والمحلات.",
+  "start_url": "/saas-chatbot/",
+  "display": "standalone",
+  "background_color": "#030014",
+  "theme_color": "#6366f1",
+  "orientation": "portrait-primary",
+  "scope": "/saas-chatbot/",
+  "lang": "ar",
+  "dir": "rtl",
+  "categories": ["business", "productivity", "utilities"],
+  "iarc_rating_id": "e84b072d-71b3-4d3e-86ae-31a8ce4e53b7",
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "/saas-chatbot/nova-logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "/saas-chatbot/nova-logo.png",
+      "sizes": "1200x630",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Nova AI Voice Assistant"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Dashboard",
+      "short_name": "Dashboard",
+      "description": "Go to your dashboard",
+      "url": "/saas-chatbot/dashboard/overview",
+      "icons": [{ "src": "/saas-chatbot/nova-logo.png", "sizes": "512x512" }]
+    },
+    {
+      "name": "Conversations",
+      "short_name": "Chats",
+      "description": "View conversations",
+      "url": "/saas-chatbot/dashboard/conversations",
+      "icons": [{ "src": "/saas-chatbot/nova-logo.png", "sizes": "512x512" }]
+    },
+    {
+      "name": "Orders",
+      "short_name": "Orders",
+      "description": "View orders",
+      "url": "/saas-chatbot/dashboard/orders",
+      "icons": [{ "src": "/saas-chatbot/nova-logo.png", "sizes": "512x512" }]
+    }
+  ],
+  "related_applications": [],
+  "handle_links": "preferred",
+  "launch_handler": {
+    "client_mode": "navigate-existing"
+  }
+}
+
+
+
+
+

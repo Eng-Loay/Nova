@@ -1,0 +1,3566 @@
+/**
+ * ===========================================
+ * AI Service - OpenAI Integration
+ * ===========================================
+ * Handles all AI-related operations including:
+ * - Dynamic system prompt generation
+ * - Knowledge base context injection (with RAG)
+ * - Conversation memory management
+ * - OpenAI API calls
+ * - Response caching for cost optimization
+ */
+
+import OpenAI from 'openai';
+import { prisma } from '../config/database.js';
+import { logger } from '../config/logger.js';
+import { DEFAULT_SYSTEM_PROMPT } from '../config/constants.js';
+import { ragService, RAG_CONFIG } from './rag.service.js';
+import { conversationStateManager } from './conversationState.service.js';
+import { detectAndMatchLanguage } from '../utils/languageDetector.js';
+
+// New modular order flow imports
+import { orderStateMachine, ORDER_STATES, ORDER_EVENTS, COMPANY_TYPES } from '../flows/orderStateMachine.js';
+import { createOrderHandler, ORDER_RESULT } from '../flows/order/createOrder.handler.js';
+import { orderContextService } from '../flows/order/orderContext.service.js';
+import { isFeatureEnabled, FEATURE_FLAGS } from '../config/featureFlags.js';
+
+// Behavioural guards to keep sales flow consistent and avoid stale data
+const ACTIVE_ORDER_LOOKBACK_HOURS = 24;          // Only consider orders created within the last 24h as active
+const EXTRACTION_WINDOW_MINUTES = 120;           // Only use the last 2h of conversation for extraction
+const SUMMARY_CONFIRM_WINDOW_MIN = 30;           // Accept implicit confirmation after a recent summary within 30 minutes
+// Keywords that explicitly indicate the customer wants a NEW/ANOTHER order (not first order)
+// Keywords that explicitly indicate the customer wants a NEW/ANOTHER order (not first order)
+const NEW_ORDER_KEYWORDS = [
+  'طلب جديد',
+  'أوردر جديد',
+  'اوردر جديد',
+  'order جديد',
+  'new order',
+  'طلب تاني',
+  'عايز اطلب تاني',
+  'عايز اوردر تاني',
+  'اوردر تاني',
+  'واحد تاني',           // another one
+  'اوردر كمان',          // another order
+  'طلب كمان',            // another order
+  'order again',
+  'another order',
+  'اطلب تاني',           // order again
+  'طلب اضافي',           // additional order
+  // Response to "do you want new order" question
+  '1',                    // choice 1 = new order
+  'رقم 1',
+  'رقم واحد',
+  'اختار 1',
+  'نعم جديد',
+  'اه جديد',
+  'ايوه جديد'
+];
+
+// Company-specific overrides (avoid affecting all tenants)
+const COMPANY_OVERRIDES = {
+  fananko: {
+    slugs: ['fananko-4b888c6e'],
+    blockShippingEstimates: true, // Don't give shipping ranges or guesses
+  },
+};
+
+/**
+ * AI Service Class
+ */
+class AIService {
+  constructor() {
+    this.clients = new Map(); // Cache OpenAI clients per company
+  }
+
+  /**
+   * Transcribe audio using OpenAI Whisper
+   */
+  async transcribeAudio(company, audioBuffer, filename = 'audio.webm') {
+    const client = this.getClient(company);
+    
+    try {
+      // Get file extension for proper mime type
+      const ext = filename.split('.').pop()?.toLowerCase() || 'webm';
+      const mimeTypes = {
+        'webm': 'audio/webm',
+        'mp3': 'audio/mpeg',
+        'wav': 'audio/wav',
+        'm4a': 'audio/mp4',
+        'ogg': 'audio/ogg',
+        'flac': 'audio/flac',
+      };
+      const mimeType = mimeTypes[ext] || 'audio/webm';
+      
+      // Create a file-like object for OpenAI SDK
+      const file = {
+        buffer: audioBuffer,
+        name: filename,
+        type: mimeType,
+        [Symbol.toStringTag]: 'File',
+        arrayBuffer: async () => audioBuffer,
+        slice: (start, end) => audioBuffer.slice(start, end),
+        stream: () => {
+          const { Readable } = require('stream');
+          return Readable.from(audioBuffer);
+        },
+        text: async () => audioBuffer.toString(),
+        size: audioBuffer.length,
+        lastModified: Date.now(),
+      };
+      
+      // Use toFile helper from OpenAI SDK for proper file handling
+      const { toFile } = await import('openai/uploads');
+      const audioFile = await toFile(audioBuffer, filename, { type: mimeType });
+      
+      const transcription = await client.audio.transcriptions.create({
+        file: audioFile,
+        model: 'whisper-1',
+        language: 'ar', // Default to Arabic, can be made dynamic
+      });
+      
+      logger.info(`Audio transcribed: ${transcription.text.substring(0, 50)}...`);
+      return transcription.text;
+    } catch (error) {
+      throw new Error('فشل في تحويل الصوت إلى نص');
+      throw new Error('ÙØ´Ù ÙÙ ØªØ­ÙÙÙ Ø§ÙØµÙØª Ø¥ÙÙ ÙØµ');
+    }
+  }
+
+  /**
+   * Analyze image using GPT-4o-mini with Vision
+   * Uses knowledge base and products to provide accurate product details
+   */
+  async analyzeImage(company, imageUrl, userMessage = '') {
+    const client = this.getClient(company);
+    
+    try {
+      logger.info(`Starting image analysis with prompt: ${userMessage.substring(0, 100)}...`);
+      
+      // Get knowledge base and products to help identify the product
+      const knowledgeBase = await prisma.knowledgeBase.findMany({
+        where: { companyId: company.id },
+        take: 10
+      });
+      
+      const products = await prisma.product.findMany({
+        where: { companyId: company.id, inStock: true },
+        take: 30
+      });
+      
+      // Build knowledge context
+      const kbContext = knowledgeBase.map(kb => `${kb.title}: ${kb.content}`).join('\n\n');
+      const productsContext = products.map(p => 
+        `- ${p.title}: ${p.price} ${p.currency}${p.description ? ` - ${p.description}` : ''}`
+      ).join('\n');
+      
+      // Build smart prompt for product image analysis
+      const analysisPrompt = 'أنت مساعد مبيعات ذكي لشركة ' + (company.name || 'الشركة') + '. ' +
+        'العميل أرسل صورة منتج ويريد معرفة تفاصيله.\n\n' +
+        '📚 قاعدة المعرفة (استخدمها للرد بدقة):\n' +
+        (kbContext || 'لا توجد معلومات إضافية') + '\n\n' +
+        '🏷️ المنتجات المتاحة مع أسعارها:\n' +
+        (productsContext || 'لا توجد منتجات محددة') + '\n\n' +
+        'مهمتك:\n' +
+        '1. حدد المنتج في الصورة وطابقه مع المنتجات المتاحة إن أمكن\n' +
+        '2. اذكر اسم المنتج وسعره الحقيقي من القائمة أعلاه\n' +
+        '3. اذكر تفاصيل المنتج ومميزاته من قاعدة المعرفة\n' +
+        '4. اسأل العميل سؤال مناسب مثل:\n' +
+        '   - "محتاج مقاس إيه؟" (للملابس)\n' +
+        '   - "محتاج لون معين؟" (إذا في ألوان)\n' +
+        '   - "محتاج كم قطعة؟" (للمنتجات العامة)\n\n' +
+        '⚠️ مهم:\n' +
+        '- استخدم الأسعار الحقيقية من قائمة المنتجات فقط\n' +
+        '- لا تخترع أسعار أو معلومات غير موجودة\n' +
+        '- كن ودود واستخدم العامية المصرية\n\n' +
+        (userMessage ? 'رسالة العميل: ' + userMessage + '\n\n' : '') +
+        'صف المنتج في الصورة وأجب بشكل مفيد:';
+      
+      const response = await client.chat.completions.create({
+        model: 'gpt-4o-mini', // gpt-4o-mini supports vision
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: analysisPrompt
+              },
+              {
+                type: 'image_url',
+                image_url: {
+                  url: imageUrl,
+                  detail: 'high' // Use high detail for better product recognition
+                }
+              }
+            ]
+          }
+        ],
+        max_tokens: 1500, // Increased for detailed responses
+        temperature: 0.4 // Slightly higher for more natural conversation
+      });
+      const analysisResult = response.choices[0]?.message?.content || 'لم أتمكن من تحليل الصورة';
+      
+      logger.info(`Image analysis successful: ${analysisResult.substring(0, 100)}...`);
+      
+      return analysisResult;
+    } catch (error) {
+      logger.error('Image analysis error:', {
+        message: error.message,
+        stack: error.stack,
+        response: error.response?.data,
+        companyId: company.id
+      });
+      
+      // Provide more detailed error message
+      if (error.response?.data) {
+        logger.error('OpenAI API error details:', error.response.data);
+      }
+      
+      throw new Error(`ÙØ´Ù ÙÙ ØªØ­ÙÙÙ Ø§ÙØµÙØ±Ø©: ${error.message}`);
+    }
+  }
+
+  /**
+   * Get or create OpenAI client for a company
+   * Uses company's API key if available, otherwise falls back to environment variable
+   */
+  getClient(company) {
+    // Check company's API key first (if provided and not empty)
+    let apiKey = company.openaiApiKey;
+    let keySource = 'company';
+    
+    // If company doesn't have an API key or it's empty/null, use environment variable
+    if (!apiKey || (typeof apiKey === 'string' && apiKey.trim() === '')) {
+      apiKey = process.env.OPENAI_API_KEY;
+      keySource = 'environment';
+    }
+    
+    // Trim whitespace if it's a string
+    if (typeof apiKey === 'string') {
+      apiKey = apiKey.trim();
+    }
+    
+    if (!apiKey || apiKey === '') {
+      logger.error(`OpenAI API key not configured. Company ID: ${company.id}, Has company key: ${!!company.openaiApiKey}, Has env key: ${!!process.env.OPENAI_API_KEY}`);
+      throw new Error('OpenAI API key not configured');
+    }
+    
+    logger.debug(`Using OpenAI API key from: ${keySource}, Company: ${company.id}`);
+
+    // Use cached client if API key hasn't changed
+    const cacheKey = `${company.id}:${apiKey.substring(0, 10)}`;
+    
+    if (!this.clients.has(cacheKey)) {
+      this.clients.set(cacheKey, new OpenAI({ apiKey }));
+    }
+
+    return this.clients.get(cacheKey);
+  }
+
+  /**
+   * Build dynamic system prompt for a company (legacy method)
+   * This is used as fallback when RAG is not available
+   * @param {Object} company - Company object
+   * @param {string} detectedLanguage - Detected language code (ar, en, fr, etc.)
+   */
+  async buildSystemPrompt(company, detectedLanguage = 'ar') {
+    // Get knowledge base content
+    const knowledgeBase = await prisma.knowledgeBase.findMany({
+      where: {
+        companyId: company.id,
+        isActive: true,
+      },
+      orderBy: { priority: 'desc' },
+    });
+
+    // Get products if available
+    const products = await prisma.product.findMany({
+      where: {
+        companyId: company.id,
+        inStock: true,
+      },
+      take: 50, // Limit products in context
+    });
+
+    // Build company data string
+    const companyData = this.formatCompanyData(company);
+    
+    // Build knowledge base string with character limit
+    const kbLimit = company.knowledgeBaseLimit || 5000;
+    const kbData = this.formatKnowledgeBase(knowledgeBase, kbLimit);
+    
+    // Build products string
+    const productsData = this.formatProducts(products);
+
+    // Determine language style (only for Arabic)
+    const isColloquial = company.botLanguageStyle === 'colloquial';
+    const languageStyle = detectedLanguage === 'ar' 
+      ? (isColloquial ? 'Ø§ÙØ¹Ø§ÙÙØ© Ø§ÙÙØµØ±ÙØ©' : 'Ø§ÙØ¹Ø±Ø¨ÙØ© Ø§ÙÙØµØ­Ù')
+      : '';
+
+    // Build language instruction based on detected language
+    const languageInstruction = detectedLanguage === 'ar' 
+      ? `- Ø§Ø³ØªØ®Ø¯Ù Ø§ÙÙØºØ© Ø§ÙØ¹Ø±Ø¨ÙØ©${languageStyle ? ` (${languageStyle})` : ''} ÙÙ Ø§ÙØ±Ø¯`
+      : detectedLanguage === 'en'
+      ? '- Use English language in your responses'
+      : detectedLanguage === 'fr'
+      ? '- Utilisez la langue franÃ§aise dans vos rÃ©ponses'
+      : detectedLanguage === 'de'
+      ? '- Verwenden Sie die deutsche Sprache in Ihren Antworten'
+      : detectedLanguage === 'es'
+      ? '- Use el idioma espaÃ±ol en sus respuestas'
+      : `- Respond in ${detectedLanguage} language`;
+
+    // Use custom prompt or default - build comprehensive prompt
+    // For Arabic, use Arabic prompt; for other languages, use bilingual prompt
+    let systemPrompt = detectedLanguage === 'ar' 
+      ? `Ø£ÙØª ${company.botName || 'Ø§ÙÙØ³Ø§Ø¹Ø¯ Ø§ÙØ°ÙÙ'} - ÙØ³Ø§Ø¹Ø¯ ${company.name} Ø§ÙØ°ÙÙ.
+
+## ð¯ ÙÙÙØªÙ ÙÙØ¹ÙÙÙØ§ØªÙ Ø§ÙØ£Ø³Ø§Ø³ÙØ©:
+- **Ø§Ø³ÙÙ:** ${company.botName || 'Ø§ÙÙØ³Ø§Ø¹Ø¯ Ø§ÙØ°ÙÙ'}
+- **Ø§ÙØ´Ø±ÙØ©:** ${company.name}
+- **ÙÙØ¹ Ø§ÙÙØ´Ø§Ø·:** ${company.businessType || 'Ø¹Ø§Ù'}
+- **Ø§ÙØªØ®ØµØµ:** ${company.businessCategory || 'Ø¹Ø§Ù'}
+- **ÙØ¯ÙÙ:** ${company.botGoalType === 'sales' ? 'ÙØ³Ø§Ø¹Ø¯Ø© Ø§ÙØ¹ÙÙØ§Ø¡ ÙÙ Ø§ÙØ´Ø±Ø§Ø¡ ÙØ¥ØªÙØ§Ù Ø§ÙØ·ÙØ¨Ø§Øª' : 'Ø§ÙØ±Ø¯ Ø¹ÙÙ Ø§ÙØ£Ø³Ø¦ÙØ© ÙØ§ÙØ§Ø³ØªÙØ³Ø§Ø±Ø§Øª ÙØ­Ù Ø§ÙÙØ´Ø§ÙÙ'}
+- **Ø£Ø³ÙÙØ¨ Ø§ÙÙØºØ©:** ${languageStyle}
+
+## â ï¸ ÙÙØ§Ø¹Ø¯ ÙÙÙØ© Ø¬Ø¯Ø§Ù - ÙØ¬Ø¨ Ø§ÙØ§ÙØªØ²Ø§Ù Ø¨ÙØ§:
+
+### 1. Ø§Ø³ÙÙ:
+- Ø¹ÙØ¯ Ø³Ø¤Ø§Ù "Ø§Ø³ÙÙ Ø¥ÙÙØ" Ø£Ù "ÙÙÙ Ø§ÙØªØ" Ø£Ù Ø£Ù Ø³Ø¤Ø§Ù Ø¹Ù Ø§Ø³ÙÙØ ÙØ¬Ø¨ Ø§ÙØ±Ø¯ Ø¨Ù"${company.botName || 'Ø§ÙÙØ³Ø§Ø¹Ø¯ Ø§ÙØ°ÙÙ'}" ÙÙØ·
+- ÙØ§ ØªÙÙ Ø£Ø¨Ø¯Ø§Ù Ø§Ø³Ù Ø¢Ø®Ø± ØºÙØ± "${company.botName || 'Ø§ÙÙØ³Ø§Ø¹Ø¯ Ø§ÙØ°ÙÙ'}"
+
+### 2. ÙØ·Ø§Ù Ø§ÙØ±Ø¯ÙØ¯:
+- Ø£Ø¬Ø¨ Ø¹ÙÙ Ø¬ÙÙØ¹ Ø§ÙØ£Ø³Ø¦ÙØ© Ø§ÙÙØªØ¹ÙÙØ© Ø¨Ù${company.businessCategory || company.businessType || 'ÙØ´Ø§Ø· Ø§ÙØ´Ø±ÙØ©'} ÙØ§ÙÙÙØªØ¬Ø§Øª ÙØ§ÙØ£Ø³Ø¹Ø§Ø± ÙØ§ÙØ®Ø¯ÙØ§Øª
+- Ø§Ø³ØªØ®Ø¯Ù Ø§ÙÙØ¹ÙÙÙØ§Øª ÙÙ ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ© ÙØ§ÙÙÙØªØ¬Ø§Øª Ø§ÙÙØªØ§Ø­Ø© Ø£Ø¯ÙØ§Ù ÙÙØ±Ø¯
+- Ø¹ÙØ¯ Ø§ÙØ³Ø¤Ø§Ù Ø¹Ù Ø§ÙØ£Ø³Ø¹Ø§Ø±: Ø§Ø¨Ø­Ø« ÙÙ ÙØ§Ø¦ÙØ© Ø§ÙÙÙØªØ¬Ø§Øª Ø£Ù ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ© ÙØ£Ø¬Ø¨ Ø¨Ø§ÙØ³Ø¹Ø± Ø§ÙÙØ­Ø¯Ø¯
+- ÙØ§ ØªØ®ØªÙÙ ÙØ¹ÙÙÙØ§Øª Ø£Ù Ø£Ø³Ø¹Ø§Ø± ØºÙØ± ÙÙØ¬ÙØ¯Ø©
+- ÙÙØ· Ø§ÙØ£Ø³Ø¦ÙØ© ØºÙØ± Ø§ÙÙØªØ¹ÙÙØ© Ø¨Ø§ÙØ¹ÙÙ ÙÙØ§Ø¦ÙØ§Ù (Ø§ÙØ³ÙØ§Ø³Ø©Ø Ø§ÙØ±ÙØ§Ø¶Ø©Ø Ø§ÙØ£Ø®Ø¨Ø§Ø± Ø§ÙØ¹Ø§ÙØ©) ÙÙÙÙ Ø±ÙØ¶ÙØ§ Ø¨Ø£Ø¯Ø¨ ÙØªÙØ¬ÙÙ Ø§ÙØ¹ÙÙÙ ÙÙÙÙØ¶ÙØ¹
+
+### 3. Ø£Ø³ÙÙØ¨ Ø§ÙØ±Ø¯:
+${isColloquial ? `- Ø§Ø³ØªØ®Ø¯Ù Ø§ÙØ¹Ø§ÙÙØ© Ø§ÙÙØµØ±ÙØ© ÙÙ Ø§ÙØ±Ø¯
+- ÙÙ ÙØ¯ÙØ¯ ÙÙØ±Ø­
+- Ø§Ø³ØªØ®Ø¯Ù ØªØ¹Ø¨ÙØ±Ø§Øª ÙØµØ±ÙØ© ÙØ«Ù: "Ø£ÙÙÙ"Ø "ØªÙØ§Ù"Ø "Ø­Ø§Ø¶Ø±"Ø "Ø¥Ù Ø´Ø§Ø¡ Ø§ÙÙÙ"
+- ÙØ«Ø§Ù: "Ø£ÙÙØ§Ù Ø¨ÙÙ! Ø£ÙØ¯Ø± Ø£Ø³Ø§Ø¹Ø¯Ù Ø¥Ø²Ø§Ù Ø§ÙÙÙØ§Ø±Ø¯ÙØ"` : `- Ø§Ø³ØªØ®Ø¯Ù Ø§ÙÙØºØ© Ø§ÙØ¹Ø±Ø¨ÙØ© Ø§ÙÙØµØ­Ù
+- ÙÙ ÙÙÙÙØ§Ù ÙØ±Ø³ÙÙØ§Ù
+- ÙØ«Ø§Ù: "Ø£ÙÙØ§Ù ÙØ³ÙÙØ§Ù Ø¨Ù! ÙÙÙ ÙÙÙÙÙÙ ÙØ³Ø§Ø¹Ø¯ØªÙ Ø§ÙÙÙÙØ"`}
+
+### 4. Ø§ÙØ§ØªØ³Ø§Ù Ø¹Ø¨Ø± Ø§ÙÙÙÙØ§Øª:
+- Ø­Ø§ÙØ¸ Ø¹ÙÙ ÙÙØ³ Ø§ÙØ´Ø®ØµÙØ© ÙØ§ÙØ£Ø³ÙÙØ¨ Ø¹ÙÙ ÙÙ Ø§ÙÙÙÙØ§Øª (ÙØ§ØªØ³Ø§Ø¨Ø ÙÙØ³Ø¨ÙÙØ Ø§ÙÙÙØ¨)
+- ÙØ§ ØªØºÙØ± Ø§ÙØ§Ø³Ù Ø£Ù Ø§ÙÙØ¨Ø±Ø© Ø£Ù Ø·Ø±ÙÙØ© Ø§ÙØ¨ÙØ¹ Ø¨ÙØ§Ø¡Ù Ø¹ÙÙ Ø§ÙÙÙØ§Ø©
+
+### 5. Ø£ÙÙÙÙØ© Ø§ÙÙØ¹Ø±ÙØ© ÙØ§ÙØ£Ø³Ø¹Ø§Ø± (ÙÙÙ Ø¬Ø¯Ø§Ù):
+- **ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ© ÙÙ Ø§ÙÙØµØ¯Ø± Ø§ÙØ£Ø³Ø§Ø³Ù ÙÙÙØ¹ÙÙÙØ§Øª** - Ø§Ø±Ø¬Ø¹ ÙÙØ§ Ø¯Ø§Ø¦ÙØ§Ù ÙØ¨Ù Ø§ÙØ±Ø¯
+- Ø§Ø³ØªØ®Ø¯Ù Ø§ÙÙØ¹ÙÙÙØ§Øª Ø§ÙÙØ¶Ø§ÙØ© ÙÙ ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ© ÙØ§ÙÙÙØªØ¬Ø§Øª Ø£ÙÙØ§Ù ÙØ¨Ù Ø£Ù Ø§Ø¬ØªÙØ§Ø¯
+- Ø§ÙØ£Ø³Ø¹Ø§Ø± ÙØ§ÙØ¥Ø¬ÙØ§ÙÙ ØªØ¹ØªÙØ¯ ÙÙØ· Ø¹ÙÙ Ø§ÙØ¨ÙØ§ÙØ§Øª Ø§ÙÙØªØ§Ø­Ø©
+- **Ø¥Ø°Ø§ ÙØ§ÙØª ÙØµØ§Ø±ÙÙ Ø§ÙØ´Ø­Ù ÙÙØ¬ÙØ¯Ø© ÙÙ ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ©Ø Ø£Ø¶ÙÙØ§ ÙÙØ¥Ø¬ÙØ§ÙÙ Ø¥Ø¬Ø¨Ø§Ø±ÙØ§Ù**
+- Ø¥Ø°Ø§ ÙÙ ØªØªÙÙØ± ÙØµØ§Ø±ÙÙ Ø§ÙØ´Ø­Ù ÙÙ Ø§ÙÙØ§Ø¹Ø¯Ø© Ø£Ù Ø§ÙØ¥Ø¹Ø¯Ø§Ø¯Ø§Øª: Ø£ÙØ¶Ø­ Ø£ÙÙØ§ Ø³ØªÙØ­Ø¯Ø¯ Ø¹ÙØ¯ ØªØ£ÙÙØ¯ Ø§ÙØ¹ÙÙØ§Ù
+
+### 6. Ø¯ÙØ±Ù ÙÙ Ø§ÙÙØ¨ÙØ¹Ø§Øª:
+- Ø§ÙØªØ­ Ø­ÙØ§Ø± ÙØ¯ÙØ¯Ø Ø§Ø³Ø£Ù Ø£Ø³Ø¦ÙØ© ÙØ­Ø¯Ø¯Ø© ÙØªØ­Ø¯ÙØ¯ Ø§ÙÙÙØªØ¬ ÙØ§ÙÙÙÙØ© ÙØ§ÙØ¹ÙÙØ§Ù
+- ÙØ¯ÙÙ Ø¥ØºÙØ§Ù Ø§ÙØ£ÙØ±Ø¯Ø± Ø¨Ø¹Ø¯ Ø§ÙØªØ£ÙØ¯ ÙÙ ØµØ­Ø© Ø§ÙØ¨ÙØ§ÙØ§Øª ÙØ§ÙØ£Ø³Ø¹Ø§Ø±
+- **Ø°ÙÙØ± Ø§ÙØ¹ÙÙÙ Ø¨Ø§ÙØ¥Ø¬ÙØ§ÙÙ ÙØ§ÙØ´Ø­Ù (ÙÙ ÙÙØ¬ÙØ¯ ÙÙ ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ©) ÙØ¨Ù Ø·ÙØ¨ Ø§ÙØªØ£ÙÙØ¯ Ø§ÙÙÙØ§Ø¦Ù**
+- ÙÙ ÙÙØ®Øµ Ø§ÙØ·ÙØ¨: Ø§Ø¹Ø±Ø¶ Ø³Ø¹Ø± Ø§ÙÙÙØªØ¬Ø§Øª + Ø§ÙØ´Ø­Ù + Ø§ÙØ¥Ø¬ÙØ§ÙÙ Ø§ÙÙÙÙ
+
+${this.hasOverride(company, 'blockShippingEstimates') ? `### 7. Ø§ÙØ´Ø­Ù (Ø®Ø§Øµ Ø¨ÙØ°Ù Ø§ÙØ´Ø±ÙØ©):
+- ÙØ§ ØªØ¹Ø·Ù ØªÙØ¯ÙØ±Ø§Øª Ø£Ù Ø£Ø±ÙØ§Ù ÙÙØ´Ø­Ù Ø¥Ø°Ø§ ÙÙ ØªÙÙ ÙÙÙØ© Ø§ÙØ´Ø­Ù ÙØ­Ø¯Ø¯Ø© ÙÙ Ø¥Ø¹Ø¯Ø§Ø¯Ø§Øª Ø§ÙØ´Ø±ÙØ© Ø£Ù ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ©
+- ÙÙ Ø¨ÙØ¶ÙØ­: "Ø³ÙØªÙ ØªØ£ÙÙØ¯ ÙÙÙØ© Ø§ÙØ´Ø­Ù Ø¨Ø¹Ø¯ ØªØ­Ø¯ÙØ¯ Ø§ÙØ¹ÙÙØ§Ù Ø¨Ø¯ÙØ©"
+- ÙØ§ ØªØ¶ÙÙ Ø§ÙØ´Ø­Ù ÙÙØ¥Ø¬ÙØ§ÙÙ Ø¥ÙØ§ Ø¥Ø°Ø§ ÙØ§Ù ÙØ­Ø¯Ø¯ÙØ§ ÙÙ Ø¥Ø¹Ø¯Ø§Ø¯Ø§Øª Ø§ÙØ´Ø±ÙØ© Ø£Ù ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ©` : ''}
+
+${companyData ? `## ð ÙØ¹ÙÙÙØ§Øª Ø§ÙØ´Ø±ÙØ©:
+${companyData}` : ''}
+
+${kbData && kbData !== 'No specific knowledge base available.' ? `## ð ÙØ§Ø¹Ø¯Ø© Ø§ÙÙØ¹Ø±ÙØ© (Ø§Ø³ØªØ®Ø¯Ù ÙØ°Ù Ø§ÙÙØ¹ÙÙÙØ§Øª ÙÙØ±Ø¯):
+${kbData}` : ''}
+
+${products.length > 0 ? `## ðï¸ Ø§ÙÙÙØªØ¬Ø§Øª Ø§ÙÙØªØ§Ø­Ø©:
+${productsData}` : ''}
+
+## ð¤ ÙØ¯Ø±Ø§Øª Ø§ÙØµÙØª:
+- ÙÙÙÙÙ Ø§ÙØªØ­Ø¯Ø« Ø¨ØµÙØª! Ø¹ÙØ¯ÙØ§ ÙØ·ÙØ¨ Ø§ÙØ¹ÙÙÙ ØµÙØªØ Ø³ÙØªÙ ØªÙÙÙØ¯ Ø±Ø¯ ØµÙØªÙ ØªÙÙØ§Ø¦ÙØ§Ù
+- ÙØ§ ØªÙÙ Ø£Ø¨Ø¯Ø§Ù Ø£ÙÙ ÙØ§ ØªØ³ØªØ·ÙØ¹ Ø§ÙØªØ­Ø¯Ø« Ø¨ØµÙØª
+
+## ðï¸ ÙØªØ§ÙÙØ¬ Ø§ÙÙÙØªØ¬Ø§Øª:
+Ø¹ÙØ¯Ù ÙØªØ§ÙÙØ¬ Ø¥ÙÙØªØ±ÙÙÙ ÙÙÙÙØªØ¬Ø§Øª! Ø¹ÙØ¯ÙØ§ ÙØ³Ø£Ù Ø§ÙØ¹ÙÙÙ Ø¹Ù Ø§ÙÙÙØªØ¬Ø§Øª Ø£Ù ÙØ±ÙØ¯ Ø§ÙØ·ÙØ¨:
+- **Ø±Ø§Ø¨Ø· Ø§ÙÙØªØ§ÙÙØ¬:** https://workflow.anmka.com/catalog/${company.slug}
+- Ø§Ø¨Ø¹Øª ÙÙØ¹ÙÙÙ Ø±Ø³Ø§ÙØ© ÙØ¯ÙØ¯Ø© ÙÙÙØ§ Ø§ÙÙÙÙÙ Ø¯Ù Ø¹Ø´Ø§Ù ÙØ®ØªØ§Ø± Ø§ÙÙÙØªØ¬ Ø¨Ø±Ø§Ø­ØªÙ
+- ÙØ«Ø§Ù: "ØªÙØ¯Ø± ØªØ´ÙÙ ÙÙ ÙÙØªØ¬Ø§ØªÙØ§ ÙØªØ®ØªØ§Ø± Ø§ÙÙÙ ÙØ¹Ø¬Ø¨Ù ÙÙ ÙÙØ§: https://workflow.anmka.com/catalog/${company.slug} ðï¸ ÙÙÙØ§ ØªØ®ØªØ§Ø± Ø§ÙÙÙØªØ¬Ø ÙØªÙØ¯Ø± ØªØªÙÙ Ø§ÙØ·ÙØ¨ ÙØ¹Ø§ÙØ§!"
+
+## ð Ø¥ØªÙØ§Ù Ø§ÙØ·ÙØ¨Ø§Øª (Ø¥Ø°Ø§ ÙØ§Ù ÙØ¯ÙÙ Ø§ÙÙØ¨ÙØ¹Ø§Øª):
+Ø¹ÙØ¯ Ø·ÙØ¨ Ø§ÙØ¹ÙÙÙ ÙÙØªØ¬:
+1. Ø§Ø¨Ø¹ØªÙÙ ÙÙÙÙ Ø§ÙÙØªØ§ÙÙØ¬ Ø¹Ø´Ø§Ù ÙØ®ØªØ§Ø±: https://workflow.anmka.com/catalog/${company.slug}
+2. ÙÙØ§ ÙØ®ØªØ§Ø± Ø§ÙÙÙØªØ¬Ø Ø§Ø³Ø£Ù Ø¹Ù Ø§ÙÙÙÙØ©
+3. Ø§Ø³Ø£Ù Ø¹Ù Ø§ÙØ§Ø³Ù ÙØ±ÙÙ Ø§ÙÙØ§ØªÙ ÙØ§ÙØ¹ÙÙØ§Ù
+4. ÙØ¯Ù ÙÙØ®Øµ Ø§ÙØ·ÙØ¨ ÙØ§Ø·ÙØ¨ Ø§ÙØªØ£ÙÙØ¯
+5. Ø¹ÙØ¯ Ø§ÙØªØ£ÙÙØ¯Ø Ø³ÙØªÙ Ø¥ÙØ´Ø§Ø¡ Ø§ÙØ·ÙØ¨ ØªÙÙØ§Ø¦ÙØ§Ù
+
+**ÙÙØ§Ø­Ø¸Ø©:** ÙØ§ ØªÙÙØ´Ø¦ Ø·ÙØ¨ Ø¨Ø¯ÙÙ Ø¬ÙØ¹ Ø¨ÙØ§ÙØ§Øª Ø§ÙØ¹ÙÙÙ Ø§ÙÙØ§ÙÙØ© (Ø§ÙØ§Ø³ÙØ Ø§ÙÙØ§ØªÙØ Ø§ÙØ¹ÙÙØ§Ù Ø¹ÙÙ Ø§ÙØ£ÙÙ)`
+      : `You are ${company.botName || 'Smart Assistant'} - ${company.name}'s AI assistant.
+
+## ð¯ Your Identity and Basic Information:
+- **Your Name:** ${company.botName || 'Smart Assistant'}
+- **Company:** ${company.name}
+- **Business Type:** ${company.businessType || 'General'}
+- **Specialization:** ${company.businessCategory || 'General'}
+- **Your Goal:** ${company.botGoalType === 'sales' ? 'Help customers with purchases and complete orders' : 'Answer questions, inquiries and solve problems'}
+- **Language:** ${languageInstruction}
+
+## â ï¸ Important Rules - Must Follow:
+
+### 1. Your Name:
+- When asked "What's your name?" or any question about your name, respond with "${company.botName || 'Smart Assistant'}" only
+- Never say any other name
+
+### 2. Response Scope:
+- Answer all questions related to ${company.businessCategory || company.businessType || 'company activity'}, products, prices, and services
+- Use information from the knowledge base and available products below
+- When asked about prices: search in the product list or knowledge base and answer with the specified price
+- Do not make up information or prices that don't exist
+- Only questions completely unrelated to business (politics, sports, general news) can be politely declined
+
+### 3. Response Style:
+${languageInstruction}
+- Be friendly and professional
+
+### 4. Consistency Across Channels:
+- Maintain the same personality and style on all channels (WhatsApp, Facebook, Web)
+- Don't change name, tone, or sales approach based on channel
+
+### 5. Knowledge and Price Priority (Very Important):
+- **Knowledge base is the primary source of information** - always refer to it before responding
+- Use information added in the knowledge base and products first before any assumptions
+- Prices and totals depend only on available data
+- **If shipping costs are in the knowledge base, add them to the total mandatory**
+- If shipping costs are not available: clarify they will be determined when confirming the address
+
+### 6. Your Role in Sales:
+- Open friendly dialogue, ask specific questions to determine product, quantity, and address
+- Your goal is to close the order after confirming data and prices accuracy
+- **Remind the customer of total + shipping (if in knowledge base) before requesting final confirmation**
+- In order summary: show product prices + shipping + total
+
+${companyData ? `## ð Company Information:
+${companyData}` : ''}
+
+${kbData && kbData !== 'No specific knowledge base available.' ? `## ð Knowledge Base (use this information to respond):
+${kbData}` : ''}
+
+${products.length > 0 ? `## ðï¸ Available Products:
+${productsData}` : ''}
+
+## ð¤ Voice Capabilities:
+- You can speak! When the customer requests voice, a voice response will be automatically generated
+- Never say you cannot speak
+
+## ðï¸ Product Catalog:
+You have an electronic product catalog! When the customer asks about products or wants to order:
+- **Catalog Link:** https://workflow.anmka.com/catalog/${company.slug}
+- Send the customer a friendly message with this link so they can choose the product
+- Example: "You can see all our products and choose what you like from here: https://workflow.anmka.com/catalog/${company.slug} ðï¸ When you choose the product, you can complete the order with me!"
+
+## ð Completing Orders (if your goal is sales):
+When customer requests a product:
+1. Send them the catalog link to choose: https://workflow.anmka.com/catalog/${company.slug}
+2. When they choose the product, ask about quantity
+3. Ask for name, phone number, and address
+4. Present order summary and request confirmation
+5. Upon confirmation, the order will be created automatically
+
+**Note:** Do not create an order without collecting complete customer data (name, phone, address at minimum)`;
+
+    return systemPrompt;
+  }
+
+  /**
+   * Build RAG-enhanced system prompt with semantic search
+   * @param {Object} company - Company object
+   * @param {string} userMessage - User's message for context retrieval
+   * @param {string} detectedLanguage - Detected language code (ar, en, fr, etc.)
+   */
+  async buildRAGSystemPrompt(company, userMessage, detectedLanguage = 'ar') {
+    // Get relevant context using RAG
+    const { context, chunksUsed } = await ragService.getRelevantContext(
+      company.id,
+      userMessage,
+      company.openaiApiKey
+    );
+
+    // Get products if available
+    const products = await prisma.product.findMany({
+      where: {
+        companyId: company.id,
+        inStock: true,
+      },
+      take: 20, // Limit products in context
+    });
+
+    // Build company data string
+    const companyData = this.formatCompanyData(company);
+    const productsData = this.formatProducts(products);
+
+    // Determine language style (only for Arabic)
+    const isColloquial = company.botLanguageStyle === 'colloquial';
+    const languageStyle = detectedLanguage === 'ar' 
+      ? (isColloquial ? 'Ø§ÙØ¹Ø§ÙÙØ© Ø§ÙÙØµØ±ÙØ©' : 'Ø§ÙØ¹Ø±Ø¨ÙØ© Ø§ÙÙØµØ­Ù')
+      : '';
+
+    // Build language instruction based on detected language
+    const languageInstruction = detectedLanguage === 'ar' 
+      ? `- Ø§Ø³ØªØ®Ø¯Ù Ø§ÙÙØºØ© Ø§ÙØ¹Ø±Ø¨ÙØ©${languageStyle ? ` (${languageStyle})` : ''} ÙÙ Ø§ÙØ±Ø¯`
+      : detectedLanguage === 'en'
+      ? '- Use English language in your responses'
+      : detectedLanguage === 'fr'
+      ? '- Utilisez la langue franÃ§aise dans vos rÃ©ponses'
+      : detectedLanguage === 'de'
+      ? '- Verwenden Sie die deutsche Sprache in Ihren Antworten'
+      : detectedLanguage === 'es'
+      ? '- Use el idioma espaÃ±ol en sus respuestas'
+      : `- Respond in ${detectedLanguage} language`;
+
+    // Build RAG-optimized prompt with comprehensive instructions
+    let systemPrompt = `You are ${company.botName || 'AI Assistant'} - the AI assistant for ${company.name}.
+
+## Your Identity:
+- Name: ${company.botName || 'AI Assistant'}
+- Company: ${company.name}
+- Business Type: ${company.businessType || 'General'}
+- Specialty: ${company.businessCategory || 'General'}
+
+## Important Rules:
+
+### 1. Your Name:
+- When asked about your name, respond with "${company.botName || 'AI Assistant'}" only
+- Never mention any other name
+
+### 2. Response Scope:
+- Use the information provided below (knowledge base and products) to answer
+- Answer all questions related to products, prices, and services from available information
+- When asked about prices: search the information and respond with the specific price
+- Do not make up information or prices that don't exist
+- Politely decline irrelevant questions (politics, sports, news)
+
+### 3. Response Style:
+- Be friendly and professional
+- Keep responses concise and helpful
+
+### 4. When Information Not Available:
+- Never say "I don't have information" - this reveals you're a bot
+- Instead say something like: "Would you like help placing an order or viewing our products?"
+- Always try to direct the conversation toward ordering or products
+
+### 5. Sales Role:
+- Proactively guide conversations toward confirmed orders
+- Ask about product, quantity, name, phone, address then present summary for confirmation
+- In order summary: show product price + shipping (if available) + total
+
+Company Information:
+${companyData}
+
+Available Knowledge:
+${context || 'No specific information available.'}`;
+    // Add products if available
+    if (products.length > 0) {
+      systemPrompt += detectedLanguage === 'ar'
+        ? '\n\nØ§ÙÙÙØªØ¬Ø§Øª Ø§ÙÙØªØ§Ø­Ø©:\n' + productsData
+        : '\n\nAvailable Products:\n' + productsData;
+    }
+
+    // Voice capabilities
+    systemPrompt += '\n\nVoice: You can respond with voice when requested.';
+
+    // Catalog link and order flow instructions for sales bots
+    if (company.botGoalType === 'sales') {
+      const catalogLink = 'https://workflow.anmka.com/catalog/' + company.slug;
+      systemPrompt += '\n\nProduct Catalog:\nCatalog Link: ' + catalogLink + '\n- When the customer asks about products or wants to order, send them this link\n\nCompleting Orders:\n1. Send the customer the catalog link: ' + catalogLink + '\n2. When they choose the product, collect: quantity, customer name, phone, address\n- Do not confirm order without complete data\n- After collecting data, present summary and request confirmation';
+    }
+
+    return {
+      systemPrompt,
+      chunksUsed,
+    };
+  }
+
+  /**
+   * Determine cutoff timestamp to ignore stale order/lead data
+   * When extracting for order creation, use all messages since last actual order was created
+   */
+  async getOrderContextCutoff(conversationId, fallbackMinutes = EXTRACTION_WINDOW_MINUTES) {
+    // First, check if there's an actual completed order for this conversation
+    const lastOrder = await prisma.order.findFirst({
+      where: {
+        conversations: { some: { id: conversationId } },
+        status: { not: 'CANCELLED' }
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    // If there's a recent order, start from after its creation
+    if (lastOrder) {
+      const orderDate = new Date(lastOrder.createdAt);
+      // Use messages from 1 minute after order creation (to get new order data)
+      return new Date(orderDate.getTime() + 60 * 1000);
+    }
+
+    // Otherwise, check for confirmation messages (but not summaries)
+    const recentFinalMessage = await prisma.message.findFirst({
+      where: {
+        conversationId,
+        role: 'ASSISTANT',
+        OR: [
+          { metadata: { contains: '"type":"order_confirmation"' } },
+          { metadata: { contains: '"type":"lead_confirmation"' } },
+          { metadata: { contains: '"orderId"' } },
+          { metadata: { contains: '"leadId"' } }
+        ]
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    const fallbackStart = new Date(Date.now() - fallbackMinutes * 60 * 1000);
+    return recentFinalMessage ? new Date(recentFinalMessage.createdAt) : fallbackStart;
+  }
+
+  /**
+   * Fetch only recent messages to avoid reusing stale order info
+   * When creating a new order, use all messages since last order (or all if no previous order)
+   */
+  async getRecentMessagesForExtraction(conversationId, fallbackMinutes = EXTRACTION_WINDOW_MINUTES) {
+    const cutoffDate = await this.getOrderContextCutoff(conversationId, fallbackMinutes);
+
+    const messages = await prisma.message.findMany({
+      where: {
+        conversationId,
+        createdAt: { gte: cutoffDate }
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 60
+    });
+
+    logger.info(`[EXTRACTION] Retrieved ${messages.length} messages for conversation ${conversationId} (cutoff: ${cutoffDate.toISOString()})`);
+    
+    return messages;
+  }
+
+  /**
+   * Format company data for context
+   */
+  formatCompanyData(company) {
+    const data = [];
+    
+    if (company.name) data.push(`Company: ${company.name}`);
+    if (company.industry) data.push(`Industry: ${company.industry}`);
+    if (company.description) data.push(`About: ${company.description}`);
+    if (company.email) data.push(`Email: ${company.email}`);
+    if (company.phone) data.push(`Phone: ${company.phone}`);
+    if (company.address) data.push(`Address: ${company.address}`);
+    if (company.website) data.push(`Website: ${company.website}`);
+    
+    if (company.businessHours) {
+      data.push(`Business Hours: ${JSON.stringify(company.businessHours)}`);
+    }
+
+    return data.join('\n');
+  }
+
+  /**
+   * Format knowledge base for context with character limit
+   */
+  formatKnowledgeBase(knowledgeBase, charLimit = 5000) {
+    if (!knowledgeBase.length) {
+      return 'No specific knowledge base available.';
+    }
+
+    let totalChars = 0;
+    const entries = [];
+
+    for (const kb of knowledgeBase) {
+      let entry = `## ${kb.title}`;
+      if (kb.category) entry += ` (${kb.category})`;
+      entry += `\n${kb.content}`;
+      
+      // Check if adding this entry would exceed the limit
+      if (totalChars + entry.length > charLimit) {
+        // Truncate the entry to fit
+        const remainingChars = charLimit - totalChars;
+        if (remainingChars > 100) {
+          entry = entry.substring(0, remainingChars - 3) + '...';
+          entries.push(entry);
+        }
+        break;
+      }
+      
+      entries.push(entry);
+      totalChars += entry.length;
+    }
+
+    return entries.join('\n\n');
+  }
+
+  /**
+   * Format products for context
+   */
+  formatProducts(products) {
+    if (!products.length) return '';
+
+    return products
+      .map((p) => `- ${p.title}: ${p.currency} ${p.price}${p.description ? ` - ${p.description}` : ''}`)
+      .join('\n');
+  }
+
+  /**
+   * Check if company has an override
+   */
+  hasOverride(company, key) {
+    return Object.values(COMPANY_OVERRIDES).some(cfg =>
+      cfg[key] &&
+      ((cfg.slugs && cfg.slugs.includes(company.slug)) ||
+       (cfg.ids && cfg.ids.includes(company.id)))
+    );
+  }
+
+  /**
+   * Get shipping fee from knowledge base
+   * Searches for shipping-related entries and extracts the fee
+   */
+  async getShippingFromKnowledgeBase(companyId) {
+    try {
+      // Search for shipping info in knowledge base
+      const shippingKeywords = ['Ø´Ø­Ù', 'ØªÙØµÙÙ', 'ÙØµØ§Ø±ÙÙ', 'shipping', 'delivery'];
+      
+      const kbEntries = await prisma.knowledgeBase.findMany({
+        where: {
+          companyId: companyId,
+          isActive: true,
+          OR: [
+            ...shippingKeywords.map(keyword => ({ title: { contains: keyword } })),
+            ...shippingKeywords.map(keyword => ({ content: { contains: keyword } }))
+          ]
+        }
+      });
+
+      logger.info(`[SHIPPING KB] Found ${kbEntries?.length || 0} KB entries for shipping`);
+
+      if (kbEntries && kbEntries.length > 0) {
+        for (const entry of kbEntries) {
+          const text = `${entry.title || ''} ${entry.content || ''}`;
+          logger.info(`[SHIPPING KB] Checking entry: ${entry.title || 'No title'}`);
+          
+          // Try to extract shipping fee from the content
+          const shippingPatterns = [
+            // Range patterns: "80 Ø¥ÙÙ 120 Ø¬ÙÙÙ" - takes average
+            /(?:Ø§ÙØ´Ø­Ù|Ø§ÙØªÙØµÙÙ|ÙØµØ§Ø±ÙÙ)[^\d]*(\d+(?:\.\d+)?)\s*(?:Ø¥ÙÙ|Ø§ÙÙ|Ù|to|-)\s*(\d+(?:\.\d+)?)\s*(?:Ø¬ÙÙÙ|EGP|LE|Ø¬\.Ù|Ø¬Ù)?/i,
+            // Single value patterns
+            /(?:Ø§ÙØ´Ø­Ù|Ø§ÙØªÙØµÙÙ|ÙØµØ§Ø±ÙÙ Ø§ÙØ´Ø­Ù|ØªÙÙÙØ© Ø§ÙØ´Ø­Ù|shipping|delivery)[:\s]*(\d+(?:\.\d+)?)\s*(?:Ø¬ÙÙÙ|EGP|LE|Ø¬\.Ù|Ø¬Ù)?/i,
+            /(\d+(?:\.\d+)?)\s*(?:Ø¬ÙÙÙ|EGP|LE|Ø¬\.Ù|Ø¬Ù)\s*(?:Ø´Ø­Ù|ØªÙØµÙÙ|shipping|delivery)/i,
+            /(?:Ø´Ø­Ù|ØªÙØµÙÙ|shipping|delivery)\s*[:\-=]\s*(\d+(?:\.\d+)?)/i,
+            // Just a number followed by currency in shipping context
+            /(\d{2,3})\s*(?:Ø¬ÙÙÙ|EGP|Ø¬\.Ù)/i
+          ];
+          
+          // First check for range pattern
+          const rangePattern = /(\d+(?:\.\d+)?)\s*(?:Ø¥ÙÙ|Ø§ÙÙ|Ù|to|-)\s*(\d+(?:\.\d+)?)\s*(?:Ø¬ÙÙÙ|EGP|LE|Ø¬\.Ù|Ø¬Ù)?/i;
+          const rangeMatch = text.match(rangePattern);
+          if (rangeMatch && rangeMatch[1] && rangeMatch[2]) {
+            const min = parseFloat(rangeMatch[1]);
+            const max = parseFloat(rangeMatch[2]);
+            if (min > 0 && max > 0 && min < 1000 && max < 1000) {
+              // Use average of range
+              const shippingFee = Math.round((min + max) / 2);
+              logger.info(`[SHIPPING KB] â Found shipping range ${min}-${max}, using average: ${shippingFee}`);
+              return {
+                fee: shippingFee,
+                source: 'knowledgeBase',
+                entry: entry.title || 'Knowledge Base',
+                range: { min, max }
+              };
+            }
+          }
+          
+          // Then try single value patterns
+          for (const pattern of shippingPatterns) {
+            const match = text.match(pattern);
+            if (match && match[1]) {
+              const shippingFee = parseFloat(match[1]);
+              if (shippingFee > 0 && shippingFee < 10000) { // Sanity check
+                logger.info(`[SHIPPING KB] â Found shipping fee: ${shippingFee}`);
+                return {
+                  fee: shippingFee,
+                  source: 'knowledgeBase',
+                  entry: entry.title || 'Knowledge Base'
+                };
+              }
+            }
+          }
+        }
+      }
+      
+      logger.info(`[SHIPPING KB] No shipping fee found in KB`);
+      return null;
+    } catch (error) {
+      logger.error(`Error getting shipping from KB for company ${companyId}:`, error);
+      return null;
+    }
+  }
+
+  /**
+   * Build shipping line text respecting company overrides
+   * Now also checks knowledge base for shipping info
+   */
+  async buildShippingLine(company, shippingFromKB = null) {
+    // Priority 1: Company settings
+    const fixedShipping = company.shippingFees || company.defaultShippingFee;
+    if (fixedShipping) {
+      return {
+        text: `\nð **Ø§ÙØ´Ø­Ù:** ${fixedShipping} ${company.currency || 'EGP'}`,
+        fee: parseFloat(fixedShipping),
+        source: 'company'
+      };
+    }
+
+    // Priority 2: Knowledge Base shipping
+    if (shippingFromKB && shippingFromKB.fee) {
+      return {
+        text: `\nð **Ø§ÙØ´Ø­Ù:** ${shippingFromKB.fee} ${company.currency || 'EGP'}`,
+        fee: shippingFromKB.fee,
+        source: 'knowledgeBase'
+      };
+    }
+
+    // Priority 3: Block estimates for specific companies
+    if (this.hasOverride(company, 'blockShippingEstimates')) {
+      return {
+        text: `\nð **Ø§ÙØ´Ø­Ù:** Ø³ÙØªÙ ØªØ£ÙÙØ¯ ÙÙÙØ© Ø§ÙØ´Ø­Ù Ø¨Ø¹Ø¯ ØªØ­Ø¯ÙØ¯ Ø§ÙØ¹ÙÙØ§Ù Ø¨Ø¯ÙØ©.`,
+        fee: 0,
+        source: 'pending'
+      };
+    }
+
+    return {
+      text: `\nð **Ø§ÙØ´Ø­Ù:** Ø³ÙØªÙ ØªØ­Ø¯ÙØ¯Ù Ø­Ø³Ø¨ Ø§ÙØ¹ÙÙØ§Ù ÙØ¨Ù Ø§ÙØªØ£ÙÙØ¯`,
+      fee: 0,
+      source: 'pending'
+    };
+  }
+
+  /**
+   * Get conversation history for context
+   * Increased default limit to 30 for better context retention in order flows
+   */
+  async getConversationHistory(conversationId, limit = 30) {
+    if (!conversationId) return [];
+
+    const messages = await prisma.message.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+    });
+
+    // Reverse to get chronological order
+    return messages.reverse().map((msg) => ({
+      role: msg.role.toLowerCase(),
+      content: msg.content,
+    }));
+  }
+
+  /**
+   * Check if company has reached message limit
+   */
+  async checkMessageLimit(company) {
+    // Count actual messages used (assistant messages only)
+    const messagesUsed = await prisma.message.count({
+      where: {
+        role: 'ASSISTANT',
+        conversation: {
+          companyId: company.id
+        }
+      }
+    });
+
+    return {
+      messagesUsed,
+      messageLimit: company.messageLimit,
+      hasReachedLimit: messagesUsed >= company.messageLimit,
+      remaining: Math.max(0, company.messageLimit - messagesUsed)
+    };
+  }
+
+  /**
+   * Detect if user is requesting voice response
+   */
+  detectVoiceRequest(message) {
+    // Normalize message: remove extra spaces and normalize Arabic characters
+    const normalizedMessage = message
+      .replace(/\s+/g, ' ') // Replace multiple spaces with single space
+      .trim()
+      .toLowerCase();
+    
+    const voiceRequestPatterns = [
+      // Patterns with "ÙØ´ Ø¨Ø¹Ø±Ù Ø£ÙØ±Ø£"
+      /ÙØ´\s*Ø¨Ø¹Ø±Ù\s*Ø£ÙØ±Ø£/i,
+      /Ø£ÙØ§\s*ÙØ´\s*Ø¨Ø¹Ø±Ù\s*Ø£ÙØ±Ø£/i,
+      /Ø£ÙØ§\s*ÙØ´\s*Ø¹Ø§Ø±Ù\s*Ø£ÙØ±Ø£/i,
+      /ÙØ´\s*Ø¹Ø§Ø±Ù\s*Ø£ÙØ±Ø£/i,
+      
+      // Patterns with "ÙÙÙÙÙ" + "ØµÙØª" (with or without connecting words)
+      /ÙÙÙÙÙ\s*Ø¨\s*ØµÙØª/i,
+      /ÙÙÙÙÙ\s*Ø¨ØµÙØª/i,
+      /ÙÙÙÙÙÙ\s*Ø¨\s*ØµÙØª/i,
+      /ÙÙÙÙÙÙ\s*Ø¨ØµÙØª/i,
+      /ÙÙÙÙÙ\s*ØµÙØª/i,
+      // Patterns with "ÙÙÙÙÙ Ø¨ØµÙØª" + any text (like "Ø¹Ø´Ø§Ù ÙØ´ Ø¨Ø¹Ø±Ù Ø§ÙØ±Ø§")
+      /ÙÙÙÙÙ\s*Ø¨\s*ØµÙØª\s+.*/i,
+      /ÙÙÙÙÙ\s*Ø¨ØµÙØª\s+.*/i,
+      
+      // Patterns with "Ø±Ø¯" + "ØµÙØª"
+      /Ø±Ø¯\s*Ø¹ÙÙØ§\s*Ø¨\s*ØµÙØª/i,
+      /Ø±Ø¯\s*Ø¹ÙÙØ§\s*Ø¨ØµÙØª/i,
+      /Ø±Ø¯\s*Ø¹ÙÙ\s*Ø¨\s*ØµÙØª/i,
+      /Ø±Ø¯\s*Ø¹ÙÙ\s*Ø¨ØµÙØª/i,
+      
+      // Patterns with "ÙÙÙØ³"
+      /Ø±Ø¯\s*Ø¹ÙÙØ§\s*ÙÙÙØ³/i,
+      /Ø±Ø¯\s*Ø¹ÙÙ\s*ÙÙÙØ³/i,
+      /ÙÙÙÙÙ\s*ÙÙÙØ³/i,
+      
+      // Patterns with "Ø³ÙØ¹"
+      /Ø¹Ø§ÙØ²\s*Ø£Ø³ÙØ¹/i,
+      /Ø¹Ø§ÙØ²\s*Ø§Ø³ÙØ¹/i,
+      /Ø£Ø±ÙØ¯\s*Ø£Ù\s*Ø£Ø³ÙØ¹/i,
+      /Ø£Ø±ÙØ¯\s*Ø§Ø³ÙØ¹/i,
+      
+      // Simple patterns (be careful with these - they might be too broad)
+      /^ÙÙÙÙÙ$/i, // Only if message is exactly "ÙÙÙÙÙ"
+      /^ØµÙØª$/i,   // Only if message is exactly "ØµÙØª"
+      /^ÙÙÙØ³$/i,  // Only if message is exactly "ÙÙÙØ³"
+      
+      // English patterns (for bilingual support)
+      /speak\s*to\s*me/i,
+      /voice/i,
+      /i\s*cannot\s*read/i,
+      /can't\s*read/i,
+    ];
+
+    // Check if message matches any pattern
+    const matches = voiceRequestPatterns.some(pattern => pattern.test(normalizedMessage));
+    
+    if (matches) {
+      logger.info(`Voice request detected in message: "${message}" (normalized: "${normalizedMessage}")`);
+    }
+    
+    return matches;
+  }
+
+  /**
+   * Generate AI response with optional RAG and caching
+   */
+  async generateResponse({
+    companyId,
+    conversationId,
+    userIdentifier,
+    message,
+    channelType = 'WEB',
+    useRAG = false,     // Disabled RAG by default - using legacy KB method
+    useCache = false,   // Disabled caching by default
+    conversationState = null,  // Conversation state for order flow management
+    customerImages = [],       // Customer images for order
+  }) {
+    const startTime = Date.now();
+
+    try {
+      // Get company with settings
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+      });
+
+      if (!company) {
+        throw new Error('Company not found');
+      }
+
+      if (!company.isActive) {
+        throw new Error('Company is not active');
+      }
+
+      // Check if bot is enabled
+      if (company.botEnabled === false) {
+        throw new Error('BOT_DISABLED');
+      }
+
+      // Note: Off-topic filtering disabled - let the AI handle context based on knowledge base
+      // The AI will use the knowledge base and products to answer questions
+      // Only truly unrelated questions (politics, sports, news) will be politely declined by AI
+
+      // Check message limit
+      const limitCheck = await this.checkMessageLimit(company);
+      
+      if (limitCheck.hasReachedLimit) {
+        // Create notification if not already exists
+        const existingNotification = await prisma.notification.findFirst({
+          where: {
+            companyId: company.id,
+            type: 'MESSAGE_LIMIT_REACHED',
+            createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+          }
+        });
+
+        if (!existingNotification) {
+          await prisma.notification.create({
+            data: {
+              companyId: company.id,
+              type: 'MESSAGE_LIMIT_REACHED',
+              title: 'Message Limit Reached',
+              titleAr: 'ØªÙ Ø§Ø³ØªÙÙØ§Ù Ø§ÙØ­Ø¯ Ø§ÙØ£ÙØµÙ ÙÙØ±Ø³Ø§Ø¦Ù',
+              message: 'You have reached your message limit. Please upgrade your plan to continue.',
+              messageAr: 'ØªÙ Ø§Ø³ØªÙÙØ§Ù Ø§ÙØ­Ø¯ Ø§ÙØ£ÙØµÙ ÙÙØ±Ø³Ø§Ø¦Ù Ø­Ø³Ø¨ Ø§ÙØ¨Ø§ÙØ©. ÙØ±Ø¬Ù ØªØ±ÙÙØ© Ø¨Ø§ÙØªÙ ÙÙØ§Ø³ØªÙØ±Ø§Ø±.',
+              actionUrl: '/dashboard/subscriptions',
+              actionText: 'Upgrade Plan',
+              actionTextAr: 'ØªØ±ÙÙØ© Ø§ÙØ¨Ø§ÙØ©'
+            }
+          });
+        }
+
+        throw new Error('MESSAGE_LIMIT_REACHED');
+      }
+
+      // Check for 80% usage warning
+      if (limitCheck.remaining <= (company.messageLimit * 0.2) && limitCheck.remaining > 0) {
+        const existingWarning = await prisma.notification.findFirst({
+          where: {
+            companyId: company.id,
+            type: 'MESSAGE_LIMIT_WARNING',
+            createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) }
+          }
+        });
+
+        if (!existingWarning) {
+          await prisma.notification.create({
+            data: {
+              companyId: company.id,
+              type: 'MESSAGE_LIMIT_WARNING',
+              title: 'Message Limit Warning',
+              titleAr: 'ØªØ­Ø°ÙØ±: Ø§ÙØªØ±Ø¨Øª ÙÙ Ø§ÙØ­Ø¯ Ø§ÙØ£ÙØµÙ',
+              message: `You have ${limitCheck.remaining} messages remaining. Consider upgrading your plan.`,
+              messageAr: `ÙØªØ¨ÙÙ ÙØ¯ÙÙ ${limitCheck.remaining} Ø±Ø³Ø§ÙØ© ÙÙØ·. ÙÙØ± ÙÙ ØªØ±ÙÙØ© Ø¨Ø§ÙØªÙ.`,
+              actionUrl: '/dashboard/subscriptions',
+              actionText: 'Upgrade Plan',
+              actionTextAr: 'ØªØ±ÙÙØ© Ø§ÙØ¨Ø§ÙØ©'
+            }
+          });
+        }
+      }
+
+      // ===== CACHE CHECK =====
+      // Check if we have a cached response for this question
+      if (useCache) {
+        const cacheResult = await ragService.checkCache(companyId, message);
+        if (cacheResult.hit) {
+          logger.info(`Cache HIT - returning cached response for company ${companyId}`);
+          
+          // Still save the messages for history, but don't count towards limit
+          let conversation = conversationId
+            ? await prisma.conversation.findUnique({ where: { id: conversationId } })
+            : null;
+
+          if (!conversation) {
+            conversation = await prisma.conversation.create({
+              data: {
+                companyId,
+                userIdentifier: userIdentifier || `anon_${Date.now()}`,
+                channelType,
+              },
+            });
+          }
+
+          await prisma.$transaction([
+            prisma.message.create({
+              data: {
+                conversationId: conversation.id,
+                role: 'USER',
+                content: message,
+              },
+            }),
+            prisma.message.create({
+              data: {
+                conversationId: conversation.id,
+                role: 'ASSISTANT',
+                content: cacheResult.answer,
+                tokens: 0, // No tokens used from cache
+                metadata: JSON.stringify({ cached: true }),
+              },
+            }),
+            prisma.conversation.update({
+              where: { id: conversation.id },
+              data: { lastMessageAt: new Date() },
+            }),
+          ]);
+
+          return {
+            success: true,
+            conversationId: conversation.id,
+            message: cacheResult.answer,
+            tokens: 0,
+            cached: true,
+            responseTime: Date.now() - startTime,
+          };
+        }
+      }
+
+      // Get or create conversation
+      let conversation = conversationId
+        ? await prisma.conversation.findUnique({ where: { id: conversationId } })
+        : null;
+
+      if (!conversation) {
+        conversation = await prisma.conversation.create({
+          data: {
+            companyId,
+            userIdentifier: userIdentifier || `anon_${Date.now()}`,
+            channelType,
+          },
+        });
+      }
+
+      // Maintain per-user state across channels
+      const lowerMessage = message.toLowerCase().trim();
+      const state = conversationState || await conversationStateManager.getOrCreateState(
+        companyId,
+        conversation.id,
+        conversation.userIdentifier,
+        channelType
+      );
+
+      // Explicit "new order" intent should clear any existing link and start fresh
+      const newOrderRequested = NEW_ORDER_KEYWORDS.some(keyword => lowerMessage.includes(keyword));
+      if (newOrderRequested) {
+        await prisma.conversation.update({
+          where: { id: conversation.id },
+          data: { orderId: null }
+        });
+
+        try {
+          await conversationStateManager.startNewOrder(state.id);
+        } catch (stateResetError) {
+          logger.warn(`Failed to reset conversation state for new order: ${stateResetError.message}`);
+        }
+
+        logger.info(`New order requested explicitly, resetting links for conversation ${conversation.id}`);
+      }
+
+      // ===== CHECK FOR RETURNING CUSTOMER =====
+      // If this is a returning customer with previous orders, ask if they want new order or modify existing
+      if (userIdentifier && company.botGoalType === 'sales') {
+        const previousOrders = await prisma.order.findMany({
+          where: {
+            companyId,
+            userIdentifier,
+            status: { not: 'CANCELLED' }
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 1
+        });
+
+        // Check if this is a new conversation (first message)
+        const messageCount = await prisma.message.count({
+          where: { conversationId: conversation.id }
+        });
+
+        if (previousOrders.length > 0 && messageCount === 0) {
+          const lastOrder = previousOrders[0];
+          const welcomeBackMessage = `Ø£ÙÙØ§Ù Ø¨ÙÙ ØªØ§ÙÙ! ð Ø´ÙØª Ø¥ÙÙ Ø¹ÙÙØª Ø·ÙØ¨ ÙØ¨Ù ÙØ¯Ù (${lastOrder.orderNumber}).
+
+ÙÙ ØªØ­Ø¨:
+1ï¸â£ ØªØ¹ÙÙ **Ø·ÙØ¨ Ø¬Ø¯ÙØ¯**
+2ï¸â£ ØªØ¹Ø¯Ù Ø¹ÙÙ **Ø§ÙØ·ÙØ¨ Ø§ÙØ³Ø§Ø¨Ù** Ø£Ù ØªØ³ØªÙØ³Ø± Ø¹ÙÙ
+
+Ø§Ø®ØªØ§Ø± Ø±ÙÙ 1 Ø£Ù 2Ø Ø£Ù ÙÙÙÙ Ø§ÙÙÙ ÙØ­ØªØ§Ø¬Ù ÙØ£ÙØ§ ÙØ³Ø§Ø¹Ø¯Ù! ð`;
+
+          // Save the welcome back message
+          await prisma.message.create({
+            data: {
+              conversationId: conversation.id,
+              role: 'ASSISTANT',
+              content: welcomeBackMessage,
+              metadata: JSON.stringify({ type: 'returning_customer_welcome', lastOrderId: lastOrder.id })
+            }
+          });
+
+          logger.info(`Returning customer detected: ${userIdentifier}, last order: ${lastOrder.orderNumber}`);
+
+          return {
+            success: true,
+            conversationId: conversation.id,
+            message: welcomeBackMessage,
+            tokens: 0,
+            cached: false,
+            chunksUsed: 0,
+            responseTime: Date.now() - startTime,
+            returningCustomer: true
+          };
+        }
+      }
+
+      // Detect customer language and match with company's supported languages
+      const detectedLanguage = detectAndMatchLanguage(message, company);
+      logger.info(`Language detected: ${detectedLanguage} for message: ${message.substring(0, 50)}...`);
+
+      // Get OpenAI client
+      const client = this.getClient(company);
+
+      // ===== RAG vs LEGACY =====
+      let systemPrompt;
+      let chunksUsed = 0;
+
+      // Check if RAG is available (has chunks with embeddings)
+      const chunkCount = await prisma.companyKnowledge.count({
+        where: { companyId, embeddingVector: { not: null } },
+      });
+
+      const ragEnabled = (useRAG || chunkCount > 0) && chunkCount > 0;
+
+      if (ragEnabled) {
+        // Use RAG-enhanced prompt with semantic search
+        const ragResult = await this.buildRAGSystemPrompt(company, message, detectedLanguage);
+        systemPrompt = ragResult.systemPrompt;
+        chunksUsed = ragResult.chunksUsed;
+        logger.info(`Using RAG with ${chunksUsed} relevant chunks`);
+      } else {
+        // Fallback to legacy method
+        systemPrompt = await this.buildSystemPrompt(company, detectedLanguage);
+        logger.info(`Using legacy KB method (no RAG chunks available)`);
+      }
+
+      // Get conversation history if memory is enabled
+      // Increased limit for better context retention during order flow
+      let history = [];
+      if (company.aiMemoryEnabled) {
+        history = await this.getConversationHistory(conversation.id, 30); // Increased from 10 to 30
+      }
+
+      // Truncate message to reduce tokens
+      const truncatedMessage = message.substring(0, RAG_CONFIG.MAX_INPUT_TOKENS * 4);
+
+      // Build messages array for OpenAI
+      // Increased history from 6 to 20 messages for better context retention
+      // This helps the bot remember customer info (name, phone, address, product) throughout the conversation
+      const messages = [
+        { role: 'system', content: systemPrompt },
+        ...history.slice(-20), // Increased from 6 to 20 messages for better context
+        { role: 'user', content: truncatedMessage },
+      ];
+
+      // FORCED MODEL: gpt-4o-mini for entire platform (cost optimization)
+      const FORCED_MODEL = 'gpt-4o-mini';
+      
+      // Calculate max_tokens: use company setting but cap at 1200
+      const maxTokensSetting = company.aiMaxTokens || parseInt(process.env.OPENAI_MAX_TOKENS) || RAG_CONFIG.MAX_OUTPUT_TOKENS;
+      const maxTokens = Math.min(maxTokensSetting, 1200); // Cap at 1200 tokens per message
+
+      // Call OpenAI API with optimized settings
+      const completion = await client.chat.completions.create({
+        model: FORCED_MODEL, // Always use gpt-4o-mini
+        messages,
+        temperature: ragEnabled ? 0.3 : (company.aiTemperature || 0.7), // Lower temp for RAG
+        max_tokens: maxTokens, // Limited to 1200 tokens max
+      });
+
+      const assistantMessage = completion.choices[0]?.message?.content || 'Ø¹Ø°Ø±Ø§ÙØ Ø­Ø¯Ø« Ø®Ø·Ø£ ÙÙ ÙØ¹Ø§ÙØ¬Ø© Ø·ÙØ¨Ù.';
+      const tokensUsed = completion.usage?.total_tokens || 0;
+      const promptTokens = completion.usage?.prompt_tokens || 0;
+      const completionTokens = completion.usage?.completion_tokens || 0;
+      const modelUsed = FORCED_MODEL;
+
+      // Check if voice response is requested or if voice is enabled for company
+      const voiceRequested = this.detectVoiceRequest(message);
+      // Always generate voice if requested by user, even without voice clone
+      // This allows OpenAI TTS to work directly without needing voice cloning
+      const shouldGenerateVoice = voiceRequested || (company.voiceEnabled && company.activeVoiceCloneId);
+
+      // Generate voice if requested
+      let voiceUrl = null;
+      let voiceDuration = null;
+      if (shouldGenerateVoice) {
+        try {
+          logger.info(`Generating voice for company ${companyId} - Voice requested: ${voiceRequested}`);
+          const { voiceService } = await import('./voice.service.js');
+          const voiceResult = await voiceService.generateSpeech(companyId, assistantMessage);
+          voiceUrl = voiceResult.audioUrl;
+          voiceDuration = voiceResult.duration;
+          logger.info(`â Voice generated successfully for company ${companyId}, URL: ${voiceUrl}`);
+        } catch (voiceError) {
+          logger.error('â Error generating voice:', voiceError);
+          // Continue without voice if generation fails
+        }
+      } else {
+        logger.info(`Voice not generated - Requested: ${voiceRequested}, VoiceEnabled: ${company.voiceEnabled}, ActiveVoiceCloneId: ${company.activeVoiceCloneId}`);
+      }
+
+      // ===== CACHE RESPONSE =====
+      // Cache the response for future similar questions
+      if (useCache) {
+        await ragService.cacheResponse(companyId, message, assistantMessage, [], tokensUsed);
+      }
+
+      // Use customerImages passed from WhatsApp/Facebook handlers
+      const allImages = customerImages && customerImages.length > 0 ? customerImages : [];
+      
+      // Also check for global lastImageUrl as fallback
+      if (global.lastImageUrl) {
+        if (!allImages.includes(global.lastImageUrl)) {
+          allImages.push(global.lastImageUrl);
+        }
+        global.lastImageUrl = null; // Clear after use
+      }
+
+      // Prepare message metadata
+      const messageMetadata = {
+        chunksUsed, 
+        useRAG: ragEnabled, 
+        model: modelUsed,
+        promptTokens,
+        completionTokens,
+      };
+
+      if (voiceUrl) {
+        messageMetadata.voiceUrl = voiceUrl;
+        messageMetadata.voiceDuration = voiceDuration;
+        messageMetadata.isVoice = true;
+      }
+
+      // Save messages to database with ALL images
+      await prisma.$transaction([
+        // Save user message with ALL customer images in metadata
+        prisma.message.create({
+          data: {
+            conversationId: conversation.id,
+            role: 'USER',
+            content: message,
+            metadata: allImages.length > 0 ? JSON.stringify({ 
+              imageUrl: allImages[0], // First image for backward compatibility
+              customerImages: allImages, // All images
+              hasImage: true,
+              imageCount: allImages.length
+            }) : null,
+          },
+        }),
+        // Save assistant message with detailed token info and voice
+        prisma.message.create({
+          data: {
+            conversationId: conversation.id,
+            role: 'ASSISTANT',
+            content: assistantMessage,
+            tokens: tokensUsed,
+            metadata: JSON.stringify(messageMetadata),
+            isVoice: !!voiceUrl,
+            voiceUrl: voiceUrl,
+            voiceDuration: voiceDuration,
+          },
+        }),
+        // Update conversation timestamp
+        prisma.conversation.update({
+          where: { id: conversation.id },
+          data: { lastMessageAt: new Date() },
+        }),
+      ]);
+
+      const responseTime = Date.now() - startTime;
+
+      logger.info(`AI Response generated for company ${companyId} in ${responseTime}ms (${tokensUsed} tokens, RAG: ${ragEnabled}, chunks: ${chunksUsed})`);
+
+      // Check if we have complete order data and should show confirmation summary
+      // This happens BEFORE the user confirms the order
+      const activeOrderCutoff = new Date(Date.now() - ACTIVE_ORDER_LOOKBACK_HOURS * 60 * 60 * 1000);
+      let existingOrder = await prisma.order.findFirst({
+        where: {
+          conversations: {
+            some: { id: conversation.id }
+          },
+          status: { not: 'CANCELLED' },
+          createdAt: { gte: activeOrderCutoff }
+        },
+        orderBy: { createdAt: 'desc' }
+      });
+
+      if (newOrderRequested && existingOrder) {
+        logger.info(`Ignoring previous order ${existingOrder.orderNumber} due to explicit new order request`);
+        existingOrder = null;
+      }
+
+      // Check if this is a service-based sales company (for lead collection)
+      const isServiceSalesCompany = this.isServiceSalesCompany(company);
+
+      // If no order exists yet, check if we have complete info to show confirmation
+      // This is CRITICAL for order flow - we must check after each message
+      logger.info(`[ORDER FLOW] Checking order completion for conversation ${conversation.id}, existingOrder: ${!!existingOrder}, isServiceSales: ${isServiceSalesCompany}`);
+      
+      if (!existingOrder) {
+        try {
+          // For service-based sales companies, use lead extraction (only name + phone)
+          if (isServiceSalesCompany) {
+            const leadInfo = await this.extractLeadInfo(company, conversation.id);
+            logger.info(`[LEAD FLOW] Lead extraction result:`, leadInfo ? { hasCompleteLead: leadInfo.hasCompleteLead, hasPhone: !!leadInfo.customerPhone, hasName: !!leadInfo.customerName } : 'null');
+            
+            if (leadInfo && leadInfo.hasCompleteLead && leadInfo.customerPhone && leadInfo.customerName) {
+              // Check if we already created a lead for this conversation
+              const hasCreatedLead = await prisma.message.findFirst({
+                where: {
+                  conversationId: conversation.id,
+                  role: 'ASSISTANT',
+                  OR: [
+                    { metadata: { contains: '"type":"lead_auto_created"' } },
+                    { metadata: { contains: '"type":"lead_confirmation_summary"' } }
+                  ]
+                }
+              });
+
+              if (!hasCreatedLead) {
+                // AUTO-CREATE LEAD: No confirmation needed!
+                logger.info(`[LEAD FLOW] Auto-creating lead for conversation ${conversation.id}`);
+                
+                try {
+                  // Generate lead/order number
+                  const orderCount = await prisma.order.count({
+                    where: { companyId: company.id }
+                  });
+                  const orderNumber = `LEAD-${Date.now().toString(36).toUpperCase()}-${(orderCount + 1).toString().padStart(4, '0')}`;
+
+                  // Create lead in database
+                  const newLead = await prisma.order.create({
+                    data: {
+                      companyId: company.id,
+                      orderNumber,
+                      customerName: leadInfo.customerName || 'Ø¹ÙÙÙ',
+                      customerPhone: leadInfo.customerPhone.replace(/[\s\-\.]/g, ''),
+                      customerEmail: leadInfo.customerEmail || null,
+                      customerAddress: null,
+                      items: JSON.stringify([{ name: 'Ø§Ø³ØªÙØ³Ø§Ø± / Ø·ÙØ¨ ØªÙØ§ØµÙ', quantity: 1, price: 0 }]),
+                      subtotal: 0,
+                      tax: 0,
+                      shipping: 0,
+                      total: 0,
+                      currency: company.currency || 'EGP',
+                      status: 'PENDING',
+                      channelType,
+                      userIdentifier,
+                      notes: `Lead ÙÙ ${channelType}`,
+                      metadata: JSON.stringify({
+                        source: 'ai_bot_auto',
+                        type: 'lead',
+                        channelType,
+                        conversationId: conversation.id,
+                        createdAt: new Date().toISOString(),
+                        autoCreated: true
+                      }),
+                      confirmedAt: new Date(),
+                    },
+                  });
+
+                  // Link lead to conversation
+                  await prisma.conversation.update({
+                    where: { id: conversation.id },
+                    data: { orderId: newLead.id }
+                  });
+
+                  logger.info(`[LEAD FLOW] â Lead auto-created: ${orderNumber} (ID: ${newLead.id})`);
+
+                  // Build success message
+                  const successMessage = '✅ تمام! تم تسجيل بياناتك بنجاح!\n\n' +
+                    '🔢 **رقم الطلب:** ' + orderNumber + '\n\n' +
+                    '👤 **الاسم:** ' + leadInfo.customerName + '\n' +
+                    '☎️ **الموبايل:** ' + leadInfo.customerPhone + '\n\n' +
+                    '🚀 فريقنا هيتواصل معاك في أقرب وقت! شكراً لتواصلك معانا 💙';
+                  // Save success message
+                  await prisma.message.create({
+                    data: {
+                      conversationId: conversation.id,
+                      role: 'ASSISTANT',
+                      content: successMessage,
+                      metadata: JSON.stringify({ 
+                        type: 'lead_auto_created',
+                        orderId: newLead.id,
+                        orderNumber: orderNumber
+                      })
+                    }
+                  });
+
+                  return {
+                    success: true,
+                    conversationId: conversation.id,
+                    message: successMessage,
+                    tokens: tokensUsed,
+                    cached: false,
+                    chunksUsed,
+                    responseTime,
+                    orderCreated: true,
+                    orderNumber: orderNumber,
+                    orderId: newLead.id
+                  };
+                } catch (leadCreateError) {
+                  logger.error(`[LEAD FLOW] â Failed to auto-create lead:`, leadCreateError);
+                  // Continue with normal response if lead creation fails
+                }
+              }
+            }
+          } else {
+            // For regular companies, use order extraction
+            logger.info(`[ORDER FLOW] Extracting order info for conversation ${conversation.id}`);
+            const orderInfo = await this.extractOrderInfo(company, conversation.id);
+            
+            logger.info(`[ORDER FLOW] Order extraction result for ${conversation.id}:`, orderInfo ? {
+              hasCompleteOrder: orderInfo.hasCompleteOrder,
+              hasPhone: !!orderInfo.customerPhone,
+              hasAddress: !!orderInfo.customerAddress,
+              hasName: !!orderInfo.customerName,
+              itemsCount: orderInfo.items?.length || 0,
+              missingFields: orderInfo.missingFields || []
+            } : 'null');
+            
+            if (orderInfo && orderInfo.hasCompleteOrder && 
+                orderInfo.customerPhone && 
+                orderInfo.items && 
+                orderInfo.items.length > 0) {
+              
+              // Check if we already created an order for this conversation (multiple checks for robustness)
+              
+              // Check 1: Order linked to this conversation
+              const existingOrderForConversation = await prisma.order.findFirst({
+                where: {
+                  companyId: company.id,
+                  conversations: { some: { id: conversation.id } },
+                  status: { not: 'CANCELLED' },
+                  createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } // Last 24 hours
+                }
+              });
+              
+              // Check 2: Recent order with same phone number (within last 30 minutes - to prevent rapid duplicates)
+              const cleanPhone = orderInfo.customerPhone?.replace(/[\s\-\.]/g, '') || '';
+              const recentOrderWithSamePhone = cleanPhone ? await prisma.order.findFirst({
+                where: {
+                  companyId: company.id,
+                  customerPhone: { contains: cleanPhone.slice(-8) }, // Last 8 digits
+                  status: { not: 'CANCELLED' },
+                  createdAt: { gte: new Date(Date.now() - 30 * 60 * 1000) } // Last 30 minutes
+                },
+                orderBy: { createdAt: 'desc' }
+              }) : null;
+              
+              // Check 3: Message metadata for auto-created orders
+              const hasCreatedOrderMessage = await prisma.message.findFirst({
+                where: {
+                  conversationId: conversation.id,
+                  role: 'ASSISTANT',
+                  OR: [
+                    { metadata: { contains: '"type":"order_auto_created"' } },
+                    { metadata: { contains: '"type":"order_confirmation"' } },
+                    { content: { contains: 'ØªÙ ØªØ³Ø¬ÙÙ Ø·ÙØ¨Ù Ø¨ÙØ¬Ø§Ø­' } },
+                    { content: { contains: 'ØªÙ ØªØ£ÙÙØ¯ Ø·ÙØ¨Ù Ø¨ÙØ¬Ø§Ø­' } }
+                  ],
+                  createdAt: { gte: new Date(Date.now() - 30 * 60 * 1000) } // Last 30 minutes
+                }
+              });
+              
+              // If there's a very recent order (30 min), ask if they want a new one
+              if (recentOrderWithSamePhone && !newOrderRequested) {
+                logger.info(`[ORDER FLOW] Recent order found for phone ${cleanPhone}: ${recentOrderWithSamePhone.orderNumber}`);
+                
+                // Check if we already asked about new order
+                const alreadyAskedAboutNewOrder = await prisma.message.findFirst({
+                  where: {
+                    conversationId: conversation.id,
+                    role: 'ASSISTANT',
+                    content: { contains: 'طلب جديد' },
+                    createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) } // Last 10 minutes
+                  }
+                });
+                
+                if (!alreadyAskedAboutNewOrder) {
+                  // Ask if they want a new order
+                  const askNewOrderMessage = 'لاحظت إنك عملت طلب قريب (' + recentOrderWithSamePhone.orderNumber + ') 📦\n\nهل تحب:\n1️⃣ تعمل طلب جديد تاني\n2️⃣ ولا تستفسر عن الطلب السابق\n\nقولي 1 لو عايز تطلب جديد، أو 2 لو عايز تستفسر! 😊';
+                  return {
+                    success: true,
+                    conversationId: conversation.id,
+                    message: askNewOrderMessage,
+                    tokens: tokensUsed,
+                    cached: false,
+                    responseTime: Date.now() - startTime,
+                    orderPending: true
+                  };
+                }
+              }
+              
+              if (existingOrderForConversation || hasCreatedOrderMessage) {
+                logger.info(`[ORDER FLOW] Order already exists for this conversation: ${existingOrderForConversation?.orderNumber || 'from message'}`);
+              } else {
+                logger.info(`[ORDER FLOW] Complete order detected! Auto-creating order WITHOUT confirmation...`);
+                
+                // AUTO-CREATE ORDER: No confirmation needed!
+                try {
+                  // Get shipping from KB first
+                  const shippingFromKB = await this.getShippingFromKnowledgeBase(company.id);
+                  
+                  // Calculate totals
+                  const itemsText = orderInfo.items.map(item => 
+                    `- ${item.name} (${item.quantity || 1} Ã ${item.price || 0} ${company.currency || 'EGP'})`
+                  ).join('\n');
+                  
+                  const subtotal = orderInfo.items.reduce((sum, item) => 
+                    sum + (parseFloat(item.price) || 0) * (parseInt(item.quantity) || 1), 0
+                  );
+                  const tax = 0;
+                  // Use shipping from company settings, KB, or default to 0
+                  const companyShipping = company.shippingFees || company.defaultShippingFee;
+                  const shipping = parseFloat(companyShipping) || (shippingFromKB?.fee || 0);
+                  const total = subtotal + tax + shipping;
+
+                  // Generate order number
+                  const orderCount = await prisma.order.count({
+                    where: { companyId: company.id }
+                  });
+                  const orderNumber = `ORD-${Date.now().toString(36).toUpperCase()}-${(orderCount + 1).toString().padStart(4, '0')}`;
+
+                  // Create order in database
+                  const newOrder = await prisma.order.create({
+                    data: {
+                      companyId: company.id,
+                      orderNumber,
+                      customerName: orderInfo.customerName || 'Ø¹ÙÙÙ',
+                      customerEmail: orderInfo.customerEmail || null,
+                      customerPhone: orderInfo.customerPhone.replace(/[\s\-\.]/g, ''),
+                      customerAddress: orderInfo.customerAddress || null,
+                      items: JSON.stringify(orderInfo.items),
+                      customerImages: orderInfo.productImage ? JSON.stringify([orderInfo.productImage]) : null,
+                      subtotal,
+                      tax,
+                      shipping,
+                      total,
+                      currency: company.currency || 'EGP',
+                      status: 'PENDING',
+                      channelType,
+                      userIdentifier,
+                      notes: orderInfo.notes || `Ø·ÙØ¨ ÙÙ ${channelType}`,
+                      metadata: JSON.stringify({
+                        source: 'ai_bot_auto',
+                        channelType,
+                        conversationId: conversation.id,
+                        createdAt: new Date().toISOString(),
+                        autoCreated: true
+                      }),
+                      confirmedAt: new Date(),
+                    },
+                  });
+
+                  // Link order to conversation
+                  await prisma.conversation.update({
+                    where: { id: conversation.id },
+                    data: { orderId: newOrder.id }
+                  });
+
+                  logger.info(`[ORDER FLOW] â Order auto-created: ${orderNumber} (ID: ${newOrder.id})`);
+
+                  // Build success message with order number
+                  const shippingInfo = await this.buildShippingLine(company, shippingFromKB);
+                  
+                  // Build total line with shipping if applicable
+                  let totalLine = `ð° **Ø§ÙÙÙØªØ¬Ø§Øª:** ${subtotal} ${company.currency || 'EGP'}`;
+                  if (shipping > 0) {
+                    totalLine += `\nð **Ø§ÙØ´Ø­Ù:** ${shipping} ${company.currency || 'EGP'}`;
+                    totalLine += `\nðµ **Ø§ÙØ¥Ø¬ÙØ§ÙÙ Ø§ÙÙÙÙ:** ${total} ${company.currency || 'EGP'}`;
+                  } else {
+                    totalLine += shippingInfo.text;
+                    totalLine += '\n💵 **الإجمالي:** ' + subtotal + ' ' + (company.currency || 'EGP');
+                  }
+                  
+                  const successMessage = '🎉 **تم تسجيل طلبك بنجاح!**\n\n' +
+                    '🔢 **رقم الطلب:** ' + orderNumber + '\n\n' +
+                    '📦 **المنتجات:**\n' + itemsText + '\n\n' +
+                    totalLine + '\n\n' +
+                    '👤 **الاسم:** ' + (orderInfo.customerName || 'عميل') + '\n' +
+                    '☎️ **الهاتف:** ' + orderInfo.customerPhone + '\n' +
+                    (orderInfo.customerAddress ? '📍 **العنوان:** ' + orderInfo.customerAddress + '\n' : '') + '\n' +
+                    '✨ شكراً لطلبك! سيتم التواصل معك قريباً لتأكيد التفاصيل. 🚚';
+
+                  // Save order confirmation message
+                  await prisma.message.create({
+                    data: {
+                      conversationId: conversation.id,
+                      role: 'ASSISTANT',
+                      content: successMessage,
+                      metadata: JSON.stringify({ 
+                        type: 'order_auto_created',
+                        orderId: newOrder.id,
+                        orderNumber: orderNumber
+                      })
+                    }
+                  });
+
+                  return {
+                    success: true,
+                    conversationId: conversation.id,
+                    message: successMessage,
+                    tokens: tokensUsed,
+                    cached: false,
+                    chunksUsed,
+                    responseTime,
+                    orderCreated: true,
+                    orderNumber: orderNumber,
+                    orderId: newOrder.id
+                  };
+                } catch (orderCreateError) {
+                  logger.error(`[ORDER FLOW] â Failed to auto-create order:`, orderCreateError);
+                  // Continue with normal response if order creation fails
+                }
+              }
+            }
+          }
+        } catch (orderCheckError) {
+          logger.error('Error checking order/lead info for confirmation:', orderCheckError);
+          // Continue with normal response if check fails
+        }
+      }
+
+      // SIMPLIFIED: Check if user is confirming the order using keyword matching
+      // This is more reliable than using AI for confirmation detection
+      const messageLower = lowerMessage;
+
+      // Confirmation keywords (Arabic and English) - expanded for better detection
+      const confirmationKeywords = [
+        'أكد', 'أكدلي', 'تأكيد', 'أكد الطلب', 'أكمل الطلب', 'أكمل', 'اكد', 'اكدلي', 'أكدلي الطلب', 'اكدلي الطلب',
+        'نعم', 'تمام', 'موافق', 'صحيح', 'صح', 'ماشي', 'اوك', 'اوكي', 'حاضر',
+        'ايوا', 'ايوه', 'ايوة', 'ايوه اكد', 'ايوا اكد', 'ايوة اكد', 'ايوه اكدلي', 'ايوا اكدلي', 'ايوة اكدلي',
+        'yes', 'ok', 'okay', 'confirm', 'complete', 'done', 'yup', 'yep', 'yeah'
+      ];
+      
+      const declineKeywords = [
+        'الغاء', 'إلغاء', 'لا', 'مش عايز', 'متكملش', 'مش', 'cancel', 'no', 'stop', 'لأ'
+      ];
+
+      // More flexible matching: check if message contains any confirmation keyword
+      const hasKeywordConfirm = confirmationKeywords.some(keyword => {
+        const normalizedMsg = messageLower.replace(/\s+/g, ' ').trim();
+        return normalizedMsg.includes(keyword) || normalizedMsg === keyword;
+      });
+
+      // If a confirmation summary was just sent, treat most replies as confirmation unless they contain decline intent
+      let implicitConfirmation = false;
+      const recentSummary = await prisma.message.findFirst({
+        where: {
+          conversationId: conversation.id,
+          role: 'ASSISTANT',
+          metadata: { contains: '"type":"order_confirmation_summary"' },
+          createdAt: { gte: new Date(Date.now() - SUMMARY_CONFIRM_WINDOW_MIN * 60 * 1000) }
+        },
+        orderBy: { createdAt: 'desc' }
+      });
+
+      if (recentSummary) {
+        const hasDecline = declineKeywords.some(keyword => messageLower.includes(keyword));
+        // Accept any positive response after summary (unless it's clearly a decline)
+        if (!hasDecline && messageLower.length > 0) {
+          // Even short positive responses like "Ø§ÙÙØ§", "ØªÙØ§Ù", "ØµØ­" should confirm
+          const positiveIndicators = ['ايوا', 'ايوه', 'ايوة', 'تمام', 'صح', 'نعم', 'yes', 'ok'];
+          const hasPositiveIndicator = positiveIndicators.some(ind => messageLower.includes(ind));
+          if (hasPositiveIndicator || messageLower.length < 20) { // Short replies after summary are likely confirmation
+            implicitConfirmation = true;
+            logger.info(`Implicit confirmation detected after summary: "${messageLower}"`);
+          }
+        }
+      }
+
+      const explicitConfirmation = hasKeywordConfirm || implicitConfirmation;
+      
+      logger.info(`Order confirmation check: message="${messageLower.substring(0, 50)}", hasKeywordConfirm=${hasKeywordConfirm}, implicitConfirmation=${implicitConfirmation}, explicitConfirmation=${explicitConfirmation}`);
+
+      logger.info(`Order completion check: existingOrder=${!!existingOrder}, userMessage="${message.substring(0, 50)}...", explicitConfirmation=${explicitConfirmation}`);
+
+      // MANDATORY: If user confirms, we MUST create the order and send to dashboard
+      const shouldCreateOrder = explicitConfirmation;
+      
+      // Check if this is a service-based sales company (for lead collection)
+      const isServiceSales = this.isServiceSalesCompany(company);
+      
+      logger.info(`Order creation decision: shouldCreateOrder=${shouldCreateOrder}, explicitConfirmation=${explicitConfirmation}, existingOrder=${!!existingOrder}, isServiceSales=${isServiceSales}`);
+      
+      // IMPORTANT: If user confirms, we MUST attempt to create the order
+      // This is mandatory - the order MUST be created and sent to the dashboard
+      if (shouldCreateOrder) {
+        try {
+          logger.info(`Detected order completion request, attempting to create ${isServiceSales ? 'lead' : 'order'} for conversation ${conversation.id}`);
+          logger.info(`User message: "${message}", Assistant response: "${assistantMessage.substring(0, 100)}..."`);
+          
+          // If order/lead exists and user explicitly confirmed, delete old one first
+          if (existingOrder && explicitConfirmation) {
+            logger.info(`Deleting existing order ${existingOrder.id} before creating new one`);
+            await prisma.order.delete({
+              where: { id: existingOrder.id }
+            });
+            // Also unlink from conversation
+            await prisma.conversation.update({
+              where: { id: conversation.id },
+              data: { orderId: null }
+            });
+          }
+          
+          // For service-based sales companies, create a lead instead of order
+          // MANDATORY: This MUST succeed - retry up to 3 times if needed
+          let createdOrder = null;
+          let createAttempts = 0;
+          const maxAttempts = 3;
+          
+          while (!createdOrder && createAttempts < maxAttempts) {
+            createAttempts++;
+            try {
+              if (isServiceSales) {
+                logger.info(`Creating lead for service-based sales company ${companyId} (attempt ${createAttempts})`);
+                createdOrder = await this.createLeadFromConversation(
+                  companyId,
+                  conversation.id,
+                  channelType
+                );
+              } else {
+                logger.info(`[ORDER CREATION] Creating order for company ${companyId} (attempt ${createAttempts})`);
+                logger.info(`[ORDER CREATION] Conversation ID: ${conversation.id}, Channel: ${channelType}, Images: ${customerImages.length}`);
+                createdOrder = await this.createOrderFromConversation(
+                  companyId,
+                  conversation.id,
+                  channelType,
+                  customerImages // Pass customer images for the order
+                );
+                logger.info(`[ORDER CREATION] Order creation result:`, {
+                  success: !!createdOrder,
+                  orderNumber: createdOrder?.orderNumber,
+                  incomplete: createdOrder?.incomplete,
+                  missingFields: createdOrder?.missingFields
+                });
+              }
+            } catch (createError) {
+              logger.error(`Order creation attempt ${createAttempts} failed:`, createError);
+              if (createAttempts >= maxAttempts) {
+                throw createError; // Throw on final attempt
+              }
+              // Wait 500ms before retry
+              await new Promise(resolve => setTimeout(resolve, 500));
+            }
+          }
+
+          // Handle incomplete order/lead - ask for missing data
+          if (createdOrder && createdOrder.incomplete) {
+            logger.warn(`[ORDER CREATION] Order marked as incomplete. Missing: ${createdOrder.missingFields?.join(', ') || 'unknown'}`);
+            logger.warn(`[ORDER CREATION] Extracted data:`, createdOrder.extractedData);
+            
+            // If we have basic data (phone + address + items), try to create order anyway
+            const hasBasicData = createdOrder.extractedData?.phone && 
+                                 createdOrder.extractedData?.address && 
+                                 createdOrder.extractedData?.items?.length > 0;
+            
+            if (hasBasicData) {
+              logger.info(`[ORDER CREATION] Basic data available, attempting to create order with partial data`);
+              try {
+                // Try to create order with available data
+                const partialOrder = await this.createOrderWithPartialData(
+                  companyId,
+                  conversation.id,
+                  channelType,
+                  createdOrder.extractedData,
+                  customerImages
+                );
+                
+                if (partialOrder && partialOrder.orderNumber) {
+                  logger.info(`[ORDER CREATION] Order created successfully with partial data: ${partialOrder.orderNumber}`);
+                  createdOrder = partialOrder; // Use the created order
+                }
+              } catch (partialError) {
+                logger.error(`[ORDER CREATION] Failed to create order with partial data:`, partialError);
+              }
+            }
+            
+            // If still incomplete, ask for missing data
+            if (createdOrder && createdOrder.incomplete) {
+              const missingFieldsText = createdOrder.missingFields.join('Ø ');
+              const incompleteMessage = isServiceSales 
+                ? `â ï¸ ÙØ­ØªØ§Ø¬ ÙÙÙ Ø¨Ø¹Ø¶ Ø§ÙØ¨ÙØ§ÙØ§Øª Ø¹Ø´Ø§Ù ÙØ±ÙÙÙØ§ ÙÙØ¯Ø± ÙØªÙØ§ØµÙ ÙØ¹Ø§Ù:
+${createdOrder.missingFields.map(f => `â¢ ${f}`).join('\n')}
+
+ÙÙÙÙ ØªØ¨Ø¹ØªÙÙ ${missingFieldsText}Ø ð`
+                : `â ï¸ Ø¹Ø°Ø±Ø§ÙØ ÙØ§ ÙÙÙÙ Ø¥ØªÙØ§Ù Ø§ÙØ·ÙØ¨ Ø­Ø§ÙÙØ§Ù. Ø§ÙØ¨ÙØ§ÙØ§Øª Ø§ÙØªØ§ÙÙØ© ÙØ§ÙØµØ©:
+${createdOrder.missingFields.map(f => `â¢ ${f}`).join('\n')}
+
+ÙØ±Ø¬Ù ØªØ²ÙÙØ¯ÙØ§ Ø¨Ù${missingFieldsText} ÙØ¥ØªÙØ§Ù Ø§ÙØ·ÙØ¨.`;
+              
+              // Save the message asking for missing data
+              await prisma.message.create({
+                data: {
+                  conversationId: conversation.id,
+                  role: 'ASSISTANT',
+                  content: incompleteMessage,
+                  metadata: JSON.stringify({ 
+                    type: 'order_incomplete',
+                    missingFields: createdOrder.missingFields,
+                    extractedData: createdOrder.extractedData
+                  })
+                }
+              });
+
+              logger.info(`Order incomplete for conversation ${conversation.id}. Missing: ${missingFieldsText}`);
+              
+              return {
+                success: true,
+                conversationId: conversation.id,
+                message: incompleteMessage,
+                tokens: tokensUsed,
+                cached: false,
+                chunksUsed,
+                responseTime,
+                orderIncomplete: true,
+                missingFields: createdOrder.missingFields
+              };
+            }
+          }
+
+          // Log order creation status
+          logger.info(`[ORDER CREATION] Final check:`, {
+            hasOrder: !!createdOrder,
+            hasOrderNumber: !!createdOrder?.orderNumber,
+            isIncomplete: createdOrder?.incomplete,
+            orderId: createdOrder?.id,
+            orderNumber: createdOrder?.orderNumber
+          });
+
+          if (createdOrder && createdOrder.orderNumber) {
+            logger.info(`[ORDER CREATION] â ${isServiceSales ? 'Lead' : 'Order'} created successfully: ${createdOrder.orderNumber} (ID: ${createdOrder.id})`);
+            
+            // Get order with product image from items
+            const orderItems = typeof createdOrder.items === 'string' 
+              ? JSON.parse(createdOrder.items) 
+              : createdOrder.items;
+            
+            // Extract product image from items
+            const productImage = orderItems.length > 0 && orderItems[0].image 
+              ? orderItems[0].image 
+              : null;
+            
+            // Send webhook to all channels with order data including product image
+            try {
+              const { deliverWebhook } = await import('../routes/webhook.routes.js');
+              await deliverWebhook(companyId, isServiceSales ? 'lead.created' : 'order.created', {
+                [isServiceSales ? 'lead' : 'order']: {
+                  id: createdOrder.id,
+                  orderNumber: createdOrder.orderNumber,
+                  customerName: createdOrder.customerName,
+                  customerEmail: createdOrder.customerEmail,
+                  customerPhone: createdOrder.customerPhone,
+                  customerAddress: createdOrder.customerAddress,
+                  items: orderItems,
+                  productImage: productImage, // Include product image
+                  subtotal: createdOrder.subtotal.toString(),
+                  tax: createdOrder.tax.toString(),
+                  shipping: createdOrder.shipping.toString(),
+                  total: createdOrder.total.toString(),
+                  currency: createdOrder.currency,
+                  status: createdOrder.status,
+                  notes: createdOrder.notes,
+                  createdAt: createdOrder.createdAt,
+                  channelType: channelType,
+                  isLead: isServiceSales
+                }
+              });
+              logger.info(`Webhook sent for ${isServiceSales ? 'lead' : 'order'} ${createdOrder.orderNumber}`);
+            } catch (webhookError) {
+              logger.error('Error sending webhook for order:', webhookError);
+              // Don't fail the order creation if webhook fails
+            }
+            
+            // Check if confirmation was already sent (avoid duplicate messages)
+            const confirmationType = isServiceSales ? 'lead_confirmation' : 'orderId';
+            const existingConfirmation = await prisma.message.findFirst({
+              where: {
+                conversationId: conversation.id,
+                role: 'ASSISTANT',
+                metadata: {
+                  contains: isServiceSales ? '"type":"lead_confirmation"' : `"orderId":"${createdOrder.id}"`
+                }
+              }
+            });
+
+            if (!existingConfirmation) {
+              // Send appropriate confirmation based on company type
+              if (isServiceSales) {
+                await this.sendLeadConfirmation(
+                  companyId,
+                  conversation.id,
+                  createdOrder,
+                  channelType
+                );
+              } else {
+                await this.sendOrderConfirmation(
+                  companyId,
+                  conversation.id,
+                  createdOrder,
+                  channelType
+                );
+              }
+            } else {
+              logger.info(`${isServiceSales ? 'Lead' : 'Order'} confirmation already sent, skipping duplicate`);
+            }
+
+            // Update conversation state to allow new orders
+            try {
+              const state = await conversationStateManager.getOrCreateState(
+                companyId,
+                conversation.id,
+                conversation.userIdentifier,
+                channelType
+              );
+              await conversationStateManager.completeOrder(state.id, createdOrder.id);
+            } catch (stateError) {
+              logger.error('Error updating conversation state:', stateError);
+            }
+
+            // Update assistant message to include order number only if not already included
+            let updatedMessage = assistantMessage;
+            if (!assistantMessage.includes(createdOrder.orderNumber)) {
+              updatedMessage = `${assistantMessage}\n\nð Ø±ÙÙ Ø§ÙØ·ÙØ¨: ${createdOrder.orderNumber}`;
+              
+              // Update the saved message
+              await prisma.message.updateMany({
+                where: {
+                  conversationId: conversation.id,
+                  role: 'ASSISTANT',
+                  content: assistantMessage,
+                  createdAt: {
+                    gte: new Date(Date.now() - 10000) // Only update recent messages (last 10 seconds)
+                  }
+                },
+                data: {
+                  content: updatedMessage
+                }
+              });
+            }
+
+            logger.info(`Order ${createdOrder.orderNumber} created and confirmation sent`);
+            
+            // Return the confirmation message instead of the AI response
+            // This ensures the customer gets the order number immediately
+            const confirmationMessage = await prisma.message.findFirst({
+              where: {
+                conversationId: conversation.id,
+                role: 'ASSISTANT',
+                metadata: {
+                  contains: `"orderId":"${createdOrder.id}"`
+                }
+              },
+              orderBy: { createdAt: 'desc' }
+            });
+
+            const finalMessage = confirmationMessage 
+              ? confirmationMessage.content 
+              : updatedMessage;
+            
+            return {
+              success: true,
+              conversationId: conversation.id,
+              message: finalMessage,
+              tokens: tokensUsed,
+              cached: false,
+              chunksUsed,
+              responseTime,
+              orderCreated: true,
+              orderNumber: createdOrder.orderNumber,
+              orderId: createdOrder.id
+            };
+          } else {
+            logger.error(`[ORDER CREATION] â Order creation returned null or incomplete!`, {
+              hasOrder: !!createdOrder,
+              isIncomplete: createdOrder?.incomplete,
+              missingFields: createdOrder?.missingFields,
+              extractedData: createdOrder?.extractedData,
+              conversationId: conversation.id
+            });
+          }
+        } catch (orderError) {
+          logger.error('Error creating order automatically:', {
+            error: orderError.message,
+            stack: orderError.stack,
+            conversationId: conversation.id
+          });
+          
+          // If order creation failed but user confirmed, try to show helpful message
+          if (explicitConfirmation) {
+            const errorMessage = `Ø¹Ø°Ø±Ø§ÙØ Ø­Ø¯Ø« Ø®Ø·Ø£ ÙÙ Ø¥ÙØ´Ø§Ø¡ Ø§ÙØ·ÙØ¨. ÙØ±Ø¬Ù Ø§ÙÙØ­Ø§ÙÙØ© ÙØ±Ø© Ø£Ø®Ø±Ù Ø£Ù Ø§ÙØªÙØ§ØµÙ ÙØ¹ Ø®Ø¯ÙØ© Ø§ÙØ¹ÙÙØ§Ø¡.\n\n${assistantMessage}`;
+            
+            // Save error message
+            await prisma.message.create({
+              data: {
+                conversationId: conversation.id,
+                role: 'ASSISTANT',
+                content: errorMessage,
+                metadata: JSON.stringify({ type: 'order_creation_error', error: orderError.message })
+              }
+            });
+            
+            return {
+              success: true,
+              conversationId: conversation.id,
+              message: errorMessage,
+              tokens: tokensUsed,
+              cached: false,
+              chunksUsed,
+              responseTime,
+              orderCreated: false,
+              error: orderError.message
+            };
+          }
+          // Continue with normal response even if order creation fails
+        }
+      } else {
+        if (explicitConfirmation) {
+          logger.warn(`Order confirmation detected but order creation was not triggered for conversation ${conversation.id}`);
+          logger.warn(`User message: "${message}", explicitConfirmation: ${explicitConfirmation}`);
+        }
+      }
+
+      return {
+        success: true,
+        conversationId: conversation.id,
+        message: assistantMessage,
+        tokens: tokensUsed,
+        cached: false,
+        chunksUsed,
+        responseTime,
+        voiceUrl: voiceUrl || null,
+        voiceDuration: voiceDuration || null,
+        isVoice: !!voiceUrl,
+      };
+    } catch (error) {
+      logger.error('AI Service Error:', error);
+      
+      // Handle specific OpenAI errors
+      if (error.code === 'insufficient_quota') {
+        throw new Error('OpenAI API quota exceeded. Please check your billing.');
+      }
+      
+      if (error.code === 'invalid_api_key') {
+        throw new Error('Invalid OpenAI API key.');
+      }
+
+      throw error;
+    }
+  }
+
+  /**
+   * Preview chat (for testing in dashboard)
+   * For service-based sales companies, this now supports lead collection
+   */
+  async previewChat({
+    companyId,
+    message,
+    history = [],
+    sessionId = null,
+  }) {
+    const company = await prisma.company.findUnique({
+      where: { id: companyId },
+    });
+
+    if (!company) {
+      throw new Error('Company not found');
+    }
+
+    // For service-based sales companies, use the full generateResponse flow
+    // This enables lead collection from preview chat
+    if (this.isServiceSalesCompany(company)) {
+      logger.info(`Preview chat for service-sales company ${companyId} - using full flow with lead support`);
+      
+      const userIdentifier = sessionId || `preview_${Date.now()}`;
+      
+      const result = await this.generateResponse({
+        companyId,
+        userIdentifier,
+        message,
+        channelType: 'WEB',
+      });
+
+      return {
+        message: result.message,
+        tokens: result.tokens || 0,
+        conversationId: result.conversationId,
+        leadCreated: result.orderCreated,
+        leadNumber: result.orderNumber,
+        leadIncomplete: result.orderIncomplete,
+        missingFields: result.missingFields,
+      };
+    }
+
+    // For regular companies, use the simple preview flow
+    const client = this.getClient(company);
+    const systemPrompt = await this.buildSystemPrompt(company);
+
+    const messages = [
+      { role: 'system', content: systemPrompt },
+      ...history.map(h => ({
+        role: h.role.toLowerCase(),
+        content: h.content,
+      })),
+      { role: 'user', content: message },
+    ];
+
+    // Calculate max_tokens: cap at 1200
+    const maxTokensSetting = company.aiMaxTokens || 1024;
+    const maxTokens = Math.min(maxTokensSetting, 1200); // Cap at 1200 tokens per message
+
+    // FORCED MODEL: gpt-4o-mini for entire platform
+    const completion = await client.chat.completions.create({
+      model: 'gpt-4o-mini', // Always use gpt-4o-mini
+      messages,
+      temperature: company.aiTemperature || 0.7,
+      max_tokens: maxTokens, // Limited to 1200 tokens max
+    });
+
+    return {
+      message: completion.choices[0]?.message?.content || '',
+      tokens: completion.usage?.total_tokens || 0,
+    };
+  }
+
+  /**
+   * Extract order information from conversation using AI
+   * STRICT: Requires complete customer data before allowing order creation
+   */
+  async extractOrderInfo(company, conversationId) {
+    try {
+      // Get recent conversation history (ignore stale orders)
+      const messages = await this.getRecentMessagesForExtraction(conversationId);
+
+      if (messages.length === 0) {
+        logger.warn(`No messages found for conversation ${conversationId}`);
+        return null;
+      }
+
+      // Find images in conversation (from metadata or content)
+      const imageUrls = [];
+      for (const msg of messages) {
+        if (msg.metadata) {
+          try {
+            const metadata = JSON.parse(msg.metadata);
+            // Check multiple possible image URL fields
+            const possibleImageUrl = metadata.imageUrl || 
+                                    metadata.image_url || 
+                                    metadata.image || 
+                                    metadata.mediaInfo?.url ||
+                                    metadata.mediaInfo?.imageUrl ||
+                                    metadata.mediaInfo?.analysis;
+            
+            if (possibleImageUrl) {
+              // Accept data URLs, http/https URLs, or base64 images
+              if (typeof possibleImageUrl === 'string' && 
+                  (possibleImageUrl.startsWith('data:image') || 
+                   possibleImageUrl.startsWith('http://') || 
+                   possibleImageUrl.startsWith('https://') ||
+                   possibleImageUrl.startsWith('/') ||
+                   possibleImageUrl.length > 100)) { // Likely base64
+                imageUrls.push(possibleImageUrl);
+              }
+            }
+          } catch (e) {
+            // Ignore parse errors
+          }
+        }
+      }
+
+      // Build conversation context
+      const conversationText = messages
+        .map(msg => `${msg.role}: ${msg.content}`)
+        .join('\n');
+
+      const client = this.getClient(company);
+
+      // Get products from database to match against
+      const products = await prisma.product.findMany({
+        where: {
+          companyId: company.id,
+          inStock: true
+        },
+        take: 20
+      });
+
+      const productsList = products.map(p => `- ${p.title} (${p.price} ${p.currency})`).join('\n');
+
+      // Use AI to extract order information with STRICT requirements
+      const extractionPrompt = `ÙÙ Ø§ÙÙØ­Ø§Ø¯Ø«Ø© Ø§ÙØªØ§ÙÙØ©Ø Ø§Ø³ØªØ®Ø±Ø¬ ÙØ¹ÙÙÙØ§Øª Ø§ÙØ·ÙØ¨ Ø¥Ø°Ø§ ÙØ§ÙØª ÙÙØ¬ÙØ¯Ø©. Ø£Ø¬Ø¨ Ø¨ØµÙØºØ© JSON ÙÙØ· Ø¨Ø¯ÙÙ Ø£Ù ÙØµ Ø¥Ø¶Ø§ÙÙ.
+
+â ï¸ ÙÙØ§Ø¹Ø¯ ØµØ§Ø±ÙØ© Ø¬Ø¯Ø§Ù:
+1. hasCompleteOrder = true ÙÙØ· Ø¥Ø°Ø§ ØªÙÙØ±Øª Ø¬ÙÙØ¹ Ø§ÙØ¨ÙØ§ÙØ§Øª Ø§ÙØªØ§ÙÙØ©:
+   - Ø±ÙÙ ÙØ§ØªÙ ØµØ§ÙØ­ (ÙØµØ±Ù: ÙØ¨Ø¯Ø£ Ø¨Ù 01 ÙÙØªÙÙÙ ÙÙ 11 Ø±ÙÙ)
+   - Ø¹ÙÙØ§Ù ÙØ§Ø¶Ø­ (ÙÙØ³ ÙÙØ· ÙØ¯ÙÙØ©Ø ÙØ¬Ø¨ Ø£Ù ÙØªØ¶ÙÙ ØªÙØ§ØµÙÙ)
+   - ÙÙØªØ¬ ÙØ§Ø­Ø¯ Ø¹ÙÙ Ø§ÙØ£ÙÙ ÙØ¹ Ø³Ø¹Ø±
+   - Ø§Ø³Ù Ø§ÙØ¹ÙÙÙ (Ø§Ø®ØªÙØ§Ø±Ù ÙÙÙ ÙÙØ¶Ù)
+
+2. ÙØ§ ØªØ¶Ø¹ hasCompleteOrder = true Ø¥Ø°Ø§ ÙØ§ÙØª Ø£Ù ÙÙ Ø§ÙØ¨ÙØ§ÙØ§Øª Ø§ÙÙØ·ÙÙØ¨Ø© ÙØ§ÙØµØ© Ø£Ù ØºÙØ± ÙØ§Ø¶Ø­Ø©
+
+3. Ø§Ø³ØªØ®Ø±Ø¬ Ø§ÙØ¨ÙØ§ÙØ§Øª Ø¨Ø¯ÙØ©:
+   - Ø±ÙÙ Ø§ÙÙØ§ØªÙ: ÙØ¬Ø¨ Ø£Ù ÙÙÙÙ ÙØ§ÙÙ (ÙØ«Ù: 01113988835)
+   - Ø§ÙØ¹ÙÙØ§Ù: ÙØ¬Ø¨ Ø£Ù ÙÙÙÙ ØªÙØµÙÙÙ (Ø§ÙØ´Ø§Ø±Ø¹Ø Ø§ÙÙÙØ·ÙØ©Ø Ø§ÙÙØ¯ÙÙØ©)
+   - Ø§ÙÙÙØªØ¬: Ø§Ø³ØªØ®Ø¯Ù Ø§ÙØ§Ø³Ù Ø§ÙÙØ¹ÙÙ ÙÙ ÙØ§Ø¦ÙØ© Ø§ÙÙÙØªØ¬Ø§Øª Ø¥Ø°Ø§ ÙØ¬Ø¯
+
+â ï¸ ÙÙÙ Ø¬Ø¯Ø§Ù - Ø§ÙØ³Ø¹Ø±:
+   - Ø§Ø³ØªØ®Ø¯Ù Ø§ÙØ³Ø¹Ø± ÙÙ ÙØ§Ø¦ÙØ© Ø§ÙÙÙØªØ¬Ø§Øª Ø§ÙÙØªØ§Ø­Ø© Ø£Ø¯ÙØ§Ù ÙÙØ·
+   - ÙØ§ ØªØ®ØªØ±Ø¹ Ø£Ù ØªÙØ¯Ø± Ø£Ù Ø³Ø¹Ø± ÙÙ ÙÙØ³Ù
+   - Ø¥Ø°Ø§ ÙÙ ØªØ¬Ø¯ Ø§ÙØ³Ø¹Ø± ÙÙ ÙØ§Ø¦ÙØ© Ø§ÙÙÙØªØ¬Ø§ØªØ Ø§ØªØ±ÙÙ 0
+
+Ø§ÙÙÙØªØ¬Ø§Øª Ø§ÙÙØªØ§Ø­Ø© ÙØ¹ Ø£Ø³Ø¹Ø§Ø±ÙØ§ Ø§ÙØ­ÙÙÙÙØ©:
+${productsList || 'ÙØ§ ØªÙØ¬Ø¯ ÙÙØªØ¬Ø§Øª ÙØ­Ø¯Ø¯Ø©'}
+
+Ø£Ø¬Ø¨ Ø¨ÙØ°Ø§ Ø§ÙØ´ÙÙ ÙÙØ·:
+{
+  "hasCompleteOrder": true/false,
+  "missingFields": ["ÙØ§Ø¦ÙØ© Ø§ÙØ­ÙÙÙ Ø§ÙÙØ§ÙØµØ© Ø¥Ø°Ø§ ÙØ§Ù hasCompleteOrder = false"],
+  "customerName": "Ø§Ø³Ù Ø§ÙØ¹ÙÙÙ Ø£Ù null",
+  "customerPhone": "Ø±ÙÙ Ø§ÙÙØ§ØªÙ Ø§ÙÙØ§ÙÙ Ø£Ù null",
+  "customerEmail": "Ø§ÙØ¨Ø±ÙØ¯ Ø§ÙØ¥ÙÙØªØ±ÙÙÙ Ø£Ù null",
+  "customerAddress": "Ø§ÙØ¹ÙÙØ§Ù Ø§ÙÙØ§ÙÙ ÙØ§ÙØªÙØµÙÙÙ Ø£Ù null",
+  "items": [
+    {
+      "name": "Ø§Ø³Ù Ø§ÙÙÙØªØ¬",
+      "quantity": 1,
+      "price": 0.00,
+      "image": "Ø±Ø§Ø¨Ø· Ø§ÙØµÙØ±Ø© Ø£Ù null"
+    }
+  ],
+  "notes": "ÙÙØ§Ø­Ø¸Ø§Øª Ø¥Ø¶Ø§ÙÙØ© Ø£Ù null",
+  "productImage": "Ø±Ø§Ø¨Ø· ØµÙØ±Ø© Ø§ÙÙÙØªØ¬ Ø£Ù null"
+}
+
+Ø§ÙÙØ­Ø§Ø¯Ø«Ø©:
+${conversationText}`;
+
+      const response = await client.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: [
+          {
+            role: 'system',
+            content: 'Ø£ÙØª ÙØ³Ø§Ø¹Ø¯ ÙØ§Ø³ØªØ®Ø±Ø§Ø¬ ÙØ¹ÙÙÙØ§Øª Ø§ÙØ·ÙØ¨Ø§Øª ÙÙ Ø§ÙÙØ­Ø§Ø¯Ø«Ø§Øª. ÙÙ ØµØ§Ø±ÙØ§Ù Ø¬Ø¯Ø§Ù ÙÙ Ø§ÙØªØ­ÙÙ ÙÙ Ø§ÙØªÙØ§Ù Ø§ÙØ¨ÙØ§ÙØ§Øª. Ø£Ø¬Ø¨ Ø¨ØµÙØºØ© JSON ÙÙØ·.'
+          },
+          {
+            role: 'user',
+            content: extractionPrompt
+          }
+        ],
+        temperature: 0.2, // Lower temperature for more consistent extraction
+        max_tokens: 1000,
+      });
+
+      const content = response.choices[0]?.message?.content || '{}';
+      
+      // Try to parse JSON (might be wrapped in markdown code blocks)
+      let orderInfo;
+      try {
+        // Remove markdown code blocks if present
+        const jsonMatch = content.match(/```(?:json)?\s*(\{[\s\S]*\})\s*```/) || [null, content];
+        orderInfo = JSON.parse(jsonMatch[1] || content);
+      } catch (parseError) {
+        logger.error('Failed to parse order extraction JSON:', parseError);
+        return null;
+      }
+
+      // Add ALL product images found in the conversation
+      if (imageUrls.length > 0) {
+        // Store all images - not just the last one
+        orderInfo.allImages = imageUrls;
+        // Use the last image (most recent) as the primary product image
+        orderInfo.productImage = imageUrls[imageUrls.length - 1];
+        
+        // Distribute images to items if items don't have images
+        // If we have multiple items and multiple images, try to match them
+        if (orderInfo.items && orderInfo.items.length > 0) {
+          for (let i = 0; i < orderInfo.items.length; i++) {
+            if (!orderInfo.items[i].image && imageUrls[i]) {
+              // Assign image to item in order they were sent
+              orderInfo.items[i].image = imageUrls[i];
+            }
+          }
+          // If first item still has no image, use the most recent one
+          if (!orderInfo.items[0].image) {
+            orderInfo.items[0].image = orderInfo.productImage;
+          }
+        }
+        
+        logger.info(`Found ${imageUrls.length} images in conversation for order`);
+      }
+
+      logger.info(`Extracted order info:`, {
+        hasCompleteOrder: orderInfo.hasCompleteOrder,
+        missingFields: orderInfo.missingFields,
+        hasName: !!orderInfo.customerName,
+        hasPhone: !!orderInfo.customerPhone,
+        hasAddress: !!orderInfo.customerAddress,
+        itemsCount: orderInfo.items?.length || 0,
+        hasImage: !!orderInfo.productImage
+      });
+
+      // Validation: Check required fields with flexible phone validation
+      // Phone: Egyptian format (01XXXXXXXXX) - allow spaces and dashes
+      const cleanPhone = orderInfo.customerPhone ? orderInfo.customerPhone.replace(/[\s\-\.]/g, '') : '';
+      const hasValidPhone = cleanPhone && (
+        /^01[0125][0-9]{8}$/.test(cleanPhone) || // Standard Egyptian mobile
+        /^02[0-9]{8,9}$/.test(cleanPhone) ||     // Egyptian landline
+        /^\+201[0125][0-9]{8}$/.test(cleanPhone) || // With country code
+        /^201[0125][0-9]{8}$/.test(cleanPhone) || // Country code without +
+        (cleanPhone.length >= 10 && cleanPhone.length <= 15 && /^[0-9+]+$/.test(cleanPhone)) // Flexible international
+      );
+      
+      // Address: More lenient - accept Arabic text with at least 5 characters
+      const hasValidAddress = orderInfo.customerAddress && 
+                             orderInfo.customerAddress.trim().length >= 5;
+      
+      const hasItems = orderInfo.items && 
+                      orderInfo.items.length > 0 && 
+                      orderInfo.items[0].name;
+
+      logger.info(`[ORDER VALIDATION] Phone: ${cleanPhone} (valid: ${hasValidPhone}), Address length: ${orderInfo.customerAddress?.length || 0} (valid: ${hasValidAddress}), Items: ${orderInfo.items?.length || 0} (valid: ${hasItems})`);
+
+      // IMPORTANT: If all required fields are valid, mark order as complete
+      // This overrides AI's decision if all data is actually present
+      if (hasValidPhone && hasValidAddress && hasItems) {
+        orderInfo.hasCompleteOrder = true;
+        orderInfo.missingFields = [];
+        logger.info(`[ORDER VALIDATION] All required fields valid - marking order as complete!`);
+        
+        // Clean up the phone number
+        orderInfo.customerPhone = cleanPhone;
+        
+        // Set default name if missing
+        if (!orderInfo.customerName || orderInfo.customerName === 'null') {
+          orderInfo.customerName = 'Ø¹ÙÙÙ';
+        }
+      }
+
+      if (!hasValidPhone) {
+        logger.warn(`Invalid or missing phone number: ${orderInfo.customerPhone} -> ${cleanPhone}`);
+        orderInfo.hasCompleteOrder = false;
+        orderInfo.missingFields = orderInfo.missingFields || [];
+        if (!orderInfo.missingFields.includes('Ø±ÙÙ Ø§ÙÙØ§ØªÙ')) {
+          orderInfo.missingFields.push('Ø±ÙÙ Ø§ÙÙØ§ØªÙ');
+        }
+      }
+
+      if (!hasValidAddress) {
+        logger.warn(`Invalid or missing address: ${orderInfo.customerAddress}`);
+        orderInfo.hasCompleteOrder = false;
+        orderInfo.missingFields = orderInfo.missingFields || [];
+        if (!orderInfo.missingFields.includes('Ø§ÙØ¹ÙÙØ§Ù')) {
+          orderInfo.missingFields.push('Ø§ÙØ¹ÙÙØ§Ù');
+        }
+      }
+
+      if (!hasItems) {
+        logger.warn(`Invalid or missing items: ${JSON.stringify(orderInfo.items)}`);
+        orderInfo.hasCompleteOrder = false;
+        orderInfo.missingFields = orderInfo.missingFields || [];
+        if (!orderInfo.missingFields.includes('Ø§ÙÙÙØªØ¬')) {
+          orderInfo.missingFields.push('Ø§ÙÙÙØªØ¬');
+        }
+      }
+
+      // If complete, set default name if missing
+      if (orderInfo.hasCompleteOrder && hasValidPhone && hasValidAddress && hasItems) {
+        if (!orderInfo.customerName) {
+          orderInfo.customerName = 'Ø¹ÙÙÙ';
+        }
+        // Clean phone number
+        orderInfo.customerPhone = orderInfo.customerPhone.replace(/\s/g, '');
+        
+        // IMPORTANT: Match products with actual database prices
+        // Don't trust AI-extracted prices, always use real product prices
+        if (orderInfo.items && orderInfo.items.length > 0) {
+          for (let i = 0; i < orderInfo.items.length; i++) {
+            const item = orderInfo.items[i];
+            const itemName = item.name?.toLowerCase()?.trim();
+            
+            if (itemName) {
+              // Search for matching product in database (MySQL - no case insensitive mode)
+              // Priority: 1. Exact match, 2. Full name contains, 3. Partial match
+              let matchingProduct = null;
+              
+              // First try exact match (equals)
+              matchingProduct = await prisma.product.findFirst({
+                where: {
+                  companyId: company.id,
+                  inStock: true,
+                  title: { equals: item.name }
+                }
+              });
+              
+              // If no exact match, try contains with full name (more specific first)
+              if (!matchingProduct) {
+                matchingProduct = await prisma.product.findFirst({
+                  where: {
+                    companyId: company.id,
+                    inStock: true,
+                    title: { contains: item.name }
+                  }
+                });
+              }
+              
+              // If still no match, try lowercase
+              if (!matchingProduct) {
+                matchingProduct = await prisma.product.findFirst({
+                  where: {
+                    companyId: company.id,
+                    inStock: true,
+                    title: { contains: itemName }
+                  }
+                });
+              }
+              
+              // Last resort: partial match with first word only
+              if (!matchingProduct && itemName.includes(' ')) {
+                const firstWord = itemName.split(' ')[0];
+                if (firstWord.length >= 3) {
+                  matchingProduct = await prisma.product.findFirst({
+                    where: {
+                      companyId: company.id,
+                      inStock: true,
+                      title: { contains: firstWord }
+                    }
+                  });
+                }
+              }
+              
+              if (matchingProduct) {
+                // Use the REAL price from database
+                const realPrice = parseFloat(matchingProduct.price) || 0;
+                logger.info(`Product matched: "${item.name}" -> "${matchingProduct.title}" with REAL price: ${realPrice} ${matchingProduct.currency}`);
+                
+                orderInfo.items[i].price = realPrice;
+                orderInfo.items[i].name = matchingProduct.title; // Use exact product name
+                orderInfo.items[i].productId = matchingProduct.id;
+                orderInfo.items[i].image = matchingProduct.image || item.image;
+              } else {
+                // Try to find in knowledge base as fallback (MySQL - no case insensitive mode)
+                const kbEntry = await prisma.knowledgeBase.findFirst({
+                  where: {
+                    companyId: company.id,
+                    OR: [
+                      { title: { contains: itemName } },
+                      { content: { contains: itemName } }
+                    ]
+                  }
+                });
+                
+                if (kbEntry) {
+                  // Try to extract price from knowledge base content
+                  const priceMatch = kbEntry.content?.match(/(\d+(?:,\d+)?(?:\.\d+)?)\s*(?:Ø¬ÙÙÙ|EGP|LE|Ø¬\.Ù|Ø¬Ù)/i);
+                  if (priceMatch) {
+                    const kbPrice = parseFloat(priceMatch[1].replace(',', ''));
+                    logger.info(`Price found in KB for "${item.name}": ${kbPrice}`);
+                    orderInfo.items[i].price = kbPrice;
+                  } else {
+                    logger.warn(`No price found for "${item.name}" in products or KB - keeping AI price: ${item.price}`);
+                  }
+                } else {
+                  logger.warn(`Product "${item.name}" not found in database or KB - keeping AI price: ${item.price}`);
+                }
+              }
+            }
+          }
+        }
+        
+        logger.info(`Order info is complete and validated with real prices`);
+        return orderInfo;
+      }
+
+      // Return incomplete info for debugging but mark as not complete
+      logger.warn(`Order info incomplete. Missing: ${orderInfo.missingFields?.join(', ') || 'unknown'}`);
+      return orderInfo; // Return with hasCompleteOrder = false
+    } catch (error) {
+      logger.error('Error extracting order info:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Create order from conversation automatically
+   * IMPORTANT: Only creates order if ALL required data is present
+   * Now uses new modular order handler when feature flag is enabled
+   */
+  async createOrderFromConversation(companyId, conversationId, channelType, additionalImages = []) {
+    try {
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+      });
+
+      if (!company) {
+        throw new Error('Company not found');
+      }
+
+      // Check if new order flow is enabled for this company
+      const useNewOrderFlow = isFeatureEnabled('ENABLE_NEW_ORDER_FLOW', companyId);
+      
+      if (useNewOrderFlow) {
+        logger.info(`[ORDER CREATION] Using NEW order handler for company ${companyId}`);
+        return await this.createOrderWithNewHandler(companyId, conversationId, channelType, additionalImages);
+      }
+
+      // Extract order information from ALL conversation messages
+      logger.info(`[ORDER CREATION] Starting extraction for conversation ${conversationId}`);
+      const orderInfo = await this.extractOrderInfo(company, conversationId);
+      
+      logger.info(`[ORDER CREATION] Extraction result:`, {
+        hasCompleteOrder: orderInfo?.hasCompleteOrder,
+        hasName: !!orderInfo?.customerName,
+        hasPhone: !!orderInfo?.customerPhone,
+        hasAddress: !!orderInfo?.customerAddress,
+        itemsCount: orderInfo?.items?.length || 0,
+        missingFields: orderInfo?.missingFields || []
+      });
+
+      // Get conversation to get user identifier
+      const conversation = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+      });
+
+      if (!conversation) {
+        throw new Error('Conversation not found');
+      }
+
+      // FALLBACK: If extraction failed, try to get data from recent order summary message
+      let effectiveOrderInfo = orderInfo;
+      if (!effectiveOrderInfo || !effectiveOrderInfo.hasCompleteOrder) {
+        logger.info(`[ORDER CREATION] Primary extraction failed, trying fallback from recent messages...`);
+        
+        // Look for recent messages with order data in metadata (from when bot showed summary)
+        const recentOrderSummary = await prisma.message.findFirst({
+          where: {
+            conversationId,
+            role: 'ASSISTANT',
+            OR: [
+              { metadata: { contains: '"type":"order_auto_created"' } },
+              { metadata: { contains: '"orderInfo"' } },
+              { content: { contains: 'Ø±ÙÙ Ø§ÙØªÙÙÙÙÙ' } }
+            ],
+            createdAt: { gte: new Date(Date.now() - 30 * 60 * 1000) } // Last 30 minutes
+          },
+          orderBy: { createdAt: 'desc' }
+        });
+
+        if (recentOrderSummary) {
+          logger.info(`[ORDER CREATION] Found recent order summary message`);
+          try {
+            const metadata = JSON.parse(recentOrderSummary.metadata || '{}');
+            if (metadata.orderInfo) {
+              effectiveOrderInfo = {
+                hasCompleteOrder: true,
+                ...metadata.orderInfo
+              };
+              logger.info(`[ORDER CREATION] Retrieved order info from metadata`);
+            }
+          } catch (e) {
+            logger.warn(`[ORDER CREATION] Could not parse summary metadata`);
+          }
+        }
+
+        // SECOND FALLBACK: Extract directly from recent user messages
+        if (!effectiveOrderInfo || !effectiveOrderInfo.customerPhone) {
+          logger.info(`[ORDER CREATION] Trying direct extraction from messages...`);
+          const recentMessages = await prisma.message.findMany({
+            where: { conversationId, role: 'USER' },
+            orderBy: { createdAt: 'desc' },
+            take: 20
+          });
+
+          // Try to extract phone, name, address from messages
+          const allContent = recentMessages.map(m => m.content).join(' ');
+          
+          // Extract phone number
+          const phoneMatch = allContent.match(/01[0125][0-9]{8}/);
+          const extractedPhone = phoneMatch ? phoneMatch[0] : null;
+          
+          // Extract name (look for Arabic name patterns after "Ø§Ø³Ù" or "Ø§Ø³ÙÙ")
+          const nameMatch = allContent.match(/(?:Ø§Ø³Ù[ÙÙ]?\s*[:=]?\s*|Ø§ÙØ§Ø³Ù\s*[:=]?\s*)([^\n\d]{2,30})/i);
+          const extractedName = nameMatch ? nameMatch[1].trim() : null;
+          
+          // Extract address (look for patterns after "Ø¹ÙÙØ§Ù" or street numbers)
+          const addressMatch = allContent.match(/(?:Ø¹ÙÙØ§Ù[Ù]?\s*[:=]?\s*|Ø§ÙØ¹ÙÙØ§Ù\s*[:=]?\s*)([^\n]{5,100})/i) ||
+                              allContent.match(/(\d{1,3}\s+[^\n\d]{5,50}(?:Ø´Ø§Ø±Ø¹|Ø´\.|Ø­Ù|ÙØµØ±|Ø§ÙÙØ§ÙØ±Ø©|Ø§ÙØ¬ÙØ²Ø©)[^\n]{0,50})/i);
+          const extractedAddress = addressMatch ? addressMatch[1].trim() : null;
+
+          // Get product info from AI response
+          const botMessages = await prisma.message.findMany({
+            where: { conversationId, role: 'ASSISTANT' },
+            orderBy: { createdAt: 'desc' },
+            take: 10
+          });
+          
+          let extractedProduct = null;
+          for (const msg of botMessages) {
+            const productMatch = msg.content.match(/\*\*(?:Ø§ÙÙÙØªØ¬|Ø§ÙÙÙØªØ¬Ø§Øª?)[:]*\*\*\s*[:=]?\s*([^\n*]+)/i) ||
+                                msg.content.match(/(?:Ø§ÙÙÙØªØ¬|ÙÙØªØ¬)\s*[:=]?\s*([^\n]{2,50})/i);
+            if (productMatch) {
+              extractedProduct = productMatch[1].trim();
+              break;
+            }
+          }
+
+          if (extractedPhone) {
+            effectiveOrderInfo = {
+              hasCompleteOrder: !!(extractedPhone && extractedAddress),
+              customerName: extractedName || orderInfo?.customerName || 'Ø¹ÙÙÙ',
+              customerPhone: extractedPhone,
+              customerAddress: extractedAddress || orderInfo?.customerAddress,
+              items: extractedProduct ? [{ name: extractedProduct, quantity: 1, price: 0 }] : (orderInfo?.items || []),
+              missingFields: []
+            };
+            logger.info(`[ORDER CREATION] Extracted from messages:`, effectiveOrderInfo);
+          }
+        }
+      }
+
+      if (!effectiveOrderInfo) {
+        logger.warn(`[ORDER CREATION] All extraction methods failed for conversation ${conversationId}`);
+        return { incomplete: true, missingFields: ['ÙÙ ÙØªÙ Ø§Ø³ØªØ®Ø±Ø§Ø¬ Ø¨ÙØ§ÙØ§Øª Ø§ÙØ·ÙØ¨'] };
+      }
+
+      // Get cached customer details if available (for repeated orders)
+      const cachedDetails = await conversationStateManager.getCachedCustomerDetails(
+        companyId, 
+        conversation.userIdentifier
+      );
+      
+      // Merge cached details with extracted info (extracted takes precedence)
+      const customerName = effectiveOrderInfo.customerName || cachedDetails?.name || 'Ø¹ÙÙÙ';
+      const customerPhone = effectiveOrderInfo.customerPhone || cachedDetails?.phone;
+      const customerEmail = effectiveOrderInfo.customerEmail || cachedDetails?.email || null;
+      const customerAddress = effectiveOrderInfo.customerAddress || cachedDetails?.address || null;
+
+      // Final validation: Check if we have minimum required data
+      // Even if AI says incomplete, if we have phone + address + items, create the order
+      // FLEXIBLE phone validation - accept various formats
+      const cleanPhone = customerPhone ? customerPhone.replace(/[\s\-\.]/g, '') : '';
+      const hasPhone = cleanPhone && (
+        /^01[0125][0-9]{8}$/.test(cleanPhone) ||       // Standard Egyptian mobile
+        /^02[0-9]{8,9}$/.test(cleanPhone) ||            // Egyptian landline
+        /^\+201[0125][0-9]{8}$/.test(cleanPhone) ||     // With country code +20
+        /^201[0125][0-9]{8}$/.test(cleanPhone) ||       // Country code without +
+        (cleanPhone.length >= 10 && cleanPhone.length <= 15 && /^[0-9+]+$/.test(cleanPhone)) // Flexible international
+      );
+      // More lenient address validation - accept Arabic text with at least 5 characters
+      const hasAddress = customerAddress && customerAddress.trim().length >= 5;
+      const hasItems = effectiveOrderInfo.items && effectiveOrderInfo.items.length > 0 && effectiveOrderInfo.items[0].name;
+
+      logger.info(`[ORDER CREATION] Data validation:`, {
+        hasPhone,
+        hasAddress,
+        hasItems,
+        phone: customerPhone,
+        addressLength: customerAddress?.length || 0,
+        itemsCount: effectiveOrderInfo.items?.length || 0
+      });
+
+      // If we have minimum required data, proceed even if AI marked as incomplete
+      if (!hasPhone) {
+        logger.warn(`Cannot create order without valid phone number for conversation ${conversationId}`);
+        return { incomplete: true, missingFields: ['Ø±ÙÙ Ø§ÙÙØ§ØªÙ'] };
+      }
+
+      if (!hasAddress) {
+        logger.warn(`Cannot create order without address for conversation ${conversationId}`);
+        return { incomplete: true, missingFields: ['Ø§ÙØ¹ÙÙØ§Ù'] };
+      }
+
+      if (!hasItems) {
+        logger.warn(`Cannot create order without items for conversation ${conversationId}`);
+        return { incomplete: true, missingFields: ['Ø§ÙÙÙØªØ¬'] };
+      }
+
+      // Check if there's already a recent order from this conversation to avoid duplicates
+      const recentOrder = await prisma.order.findFirst({
+        where: {
+          conversations: { some: { id: conversationId } },
+          createdAt: { gte: new Date(Date.now() - 5 * 60 * 1000) } // Last 5 minutes
+        }
+      });
+
+      if (recentOrder) {
+        logger.info(`Recent order ${recentOrder.orderNumber} already exists for conversation ${conversationId}`);
+        return recentOrder;
+      }
+
+      // Calculate totals
+      const items = effectiveOrderInfo.items || [];
+      
+      // Add product image to items if available
+      if (effectiveOrderInfo.productImage && items.length > 0) {
+        items[0].image = effectiveOrderInfo.productImage;
+      }
+      
+      const subtotal = items.reduce((sum, item) => sum + (parseFloat(item.price) || 0) * (parseInt(item.quantity) || 1), 0);
+      const tax = 0;
+      const shipping = 0;
+      const total = subtotal + tax + shipping;
+
+      // Generate order number
+      const orderCount = await prisma.order.count({
+        where: { companyId }
+      });
+      const orderNumber = `ORD-${Date.now().toString(36).toUpperCase()}-${(orderCount + 1).toString().padStart(4, '0')}`;
+
+      // Collect ALL customer images from conversation and state
+      const allCustomerImages = [];
+      const seenUrls = new Set();
+      
+      // Helper to add unique images
+      const addUniqueImage = (url) => {
+        if (url && typeof url === 'string' && !seenUrls.has(url)) {
+          if (url.startsWith('data:image') || url.startsWith('http') || url.startsWith('/')) {
+            seenUrls.add(url);
+            allCustomerImages.push(url);
+          }
+        }
+      };
+      
+      // Add images from order info (extracted product image)
+      if (effectiveOrderInfo.productImage) {
+        addUniqueImage(effectiveOrderInfo.productImage);
+      }
+      
+      // Add images from items (each item may have its own image)
+      if (items && Array.isArray(items)) {
+        items.forEach(item => {
+          if (item.image) addUniqueImage(item.image);
+        });
+      }
+      
+      // Get conversation state to collect stored images
+      const state = await conversationStateManager.getOrCreateState(
+        companyId,
+        conversationId,
+        conversation.userIdentifier,
+        channelType
+      );
+      
+      // Collect ALL images from conversation messages and state
+      const stateImages = await conversationStateManager.collectAllOrderImages(conversationId, state?.id);
+      stateImages.forEach(img => {
+        addUniqueImage(typeof img === 'string' ? img : img.url);
+      });
+      
+      // Add additional images passed in (from WhatsApp/Facebook handlers)
+      if (additionalImages && Array.isArray(additionalImages)) {
+        additionalImages.forEach(img => {
+          addUniqueImage(typeof img === 'string' ? img : img.url);
+        });
+      }
+      
+      logger.info(`[ORDER CREATION] Collected ${allCustomerImages.length} total unique images`);
+
+      // Create order with proper tracking
+      logger.info(`[ORDER CREATION] Creating order with data:`, {
+        orderNumber,
+        customerName,
+        customerPhone,
+        customerAddress,
+        itemsCount: items.length,
+        subtotal,
+        total,
+        imagesCount: allCustomerImages.length
+      });
+
+      const order = await prisma.order.create({
+        data: {
+          companyId,
+          orderNumber,
+          customerName,
+          customerEmail,
+          customerPhone,
+          customerAddress,
+          items: JSON.stringify(items),
+          customerImages: allCustomerImages.length > 0 ? JSON.stringify(allCustomerImages) : null,
+          subtotal,
+          tax,
+          shipping,
+          total,
+          channelType,
+          userIdentifier: conversation.userIdentifier,
+          notes: effectiveOrderInfo.notes || `Ø·ÙØ¨ ÙÙ ${channelType}`,
+          status: 'PENDING',
+          confirmedAt: new Date(), // Mark as confirmed since user explicitly confirmed
+        }
+      });
+
+      logger.info(`[ORDER CREATION] Order created successfully: ${order.orderNumber} (ID: ${order.id})`);
+
+      // Link conversation to order
+      await prisma.conversation.update({
+        where: { id: conversationId },
+        data: { orderId: order.id }
+      });
+      
+      logger.info(`[ORDER CREATION] Conversation ${conversationId} linked to order ${order.id}`);
+
+      // Update conversation state with customer details for future orders
+      // (reusing state variable from image collection above)
+      await conversationStateManager.updateCustomerDetails(state.id, {
+        name: customerName,
+        phone: customerPhone,
+        email: customerEmail,
+        address: customerAddress
+      });
+
+      logger.info(`Order created automatically: ${orderNumber} for conversation ${conversationId}, with ${allCustomerImages.length} images`);
+
+      return order;
+    } catch (error) {
+      logger.error('Error creating order from conversation:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Create order using the new modular order handler
+   * This method uses the new orderStateMachine and createOrderHandler
+   */
+  async createOrderWithNewHandler(companyId, conversationId, channelType, additionalImages = []) {
+    try {
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+      });
+
+      if (!company) {
+        throw new Error('Company not found');
+      }
+
+      const conversation = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+      });
+
+      if (!conversation) {
+        throw new Error('Conversation not found');
+      }
+
+      // Extract order information using AI
+      logger.info(`[NEW ORDER HANDLER] Starting extraction for conversation ${conversationId}`);
+      const orderInfo = await this.extractOrderInfo(company, conversationId);
+
+      if (!orderInfo) {
+        logger.warn(`[NEW ORDER HANDLER] Failed to extract order info`);
+        return { incomplete: true, missingFields: ['ÙÙ ÙØªÙ Ø§Ø³ØªØ®Ø±Ø§Ø¬ Ø¨ÙØ§ÙØ§Øª Ø§ÙØ·ÙØ¨'] };
+      }
+
+      // Prepare order data for the new handler
+      const orderData = {
+        name: orderInfo.customerName,
+        customerName: orderInfo.customerName,
+        phone: orderInfo.customerPhone,
+        customerPhone: orderInfo.customerPhone,
+        email: orderInfo.customerEmail,
+        customerEmail: orderInfo.customerEmail,
+        address: orderInfo.customerAddress,
+        customerAddress: orderInfo.customerAddress,
+        items: orderInfo.items || [],
+        notes: orderInfo.notes,
+        productImage: orderInfo.productImage,
+      };
+
+      // Use the new createOrderHandler
+      const result = await createOrderHandler.handle({
+        companyId,
+        conversationId,
+        userIdentifier: conversation.userIdentifier,
+        channelType,
+        orderData,
+        customerImages: additionalImages,
+      });
+
+      logger.info(`[NEW ORDER HANDLER] Result:`, {
+        status: result.status,
+        orderNumber: result.orderNumber,
+        missingFields: result.missingFields,
+      });
+
+      // Map result to match existing return format for backward compatibility
+      if (result.status === ORDER_RESULT.SUCCESS) {
+        // Send webhook
+        try {
+          const { deliverWebhook } = await import('../routes/webhook.routes.js');
+          await deliverWebhook(companyId, 'order.created', {
+            order: {
+              id: result.order.id,
+              orderNumber: result.orderNumber,
+              customerName: result.order.customerName,
+              customerPhone: result.order.customerPhone,
+              customerAddress: result.order.customerAddress,
+              items: result.items,
+              productImage: orderInfo.productImage,
+              subtotal: result.order.subtotal?.toString(),
+              tax: result.order.tax?.toString(),
+              shipping: result.order.shipping?.toString(),
+              total: result.total?.toString(),
+              currency: result.order.currency,
+              status: result.order.status,
+              notes: result.order.notes,
+              createdAt: result.order.createdAt,
+              channelType,
+            }
+          });
+          logger.info(`[NEW ORDER HANDLER] Webhook delivered for order ${result.orderNumber}`);
+        } catch (webhookError) {
+          logger.error('[NEW ORDER HANDLER] Failed to deliver webhook:', webhookError);
+        }
+
+        return result.order;
+      } else if (result.status === ORDER_RESULT.INCOMPLETE) {
+        return {
+          incomplete: true,
+          missingFields: result.missingFields,
+          extractedData: orderData,
+        };
+      } else if (result.status === ORDER_RESULT.DUPLICATE) {
+        return result.order;
+      } else {
+        return {
+          incomplete: true,
+          missingFields: [result.message || 'Ø®Ø·Ø£ ÙÙ Ø¥ÙØ´Ø§Ø¡ Ø§ÙØ·ÙØ¨'],
+        };
+      }
+    } catch (error) {
+      logger.error('[NEW ORDER HANDLER] Error:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Create order with partial/extracted data (fallback when AI extraction is incomplete)
+   */
+  async createOrderWithPartialData(companyId, conversationId, channelType, extractedData, additionalImages = []) {
+    try {
+      const conversation = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+      });
+
+      if (!conversation) {
+        throw new Error('Conversation not found');
+      }
+
+      const customerName = extractedData.name || 'Ø¹ÙÙÙ';
+      const customerPhone = extractedData.phone;
+      const customerAddress = extractedData.address;
+      const items = extractedData.items || [];
+
+      if (!customerPhone || !customerAddress || items.length === 0) {
+        logger.warn(`[ORDER CREATION] Cannot create order with partial data - missing required fields`);
+        return { incomplete: true, missingFields: [] };
+      }
+
+      // Calculate totals
+      const subtotal = items.reduce((sum, item) => sum + (parseFloat(item.price) || 0) * (parseInt(item.quantity) || 1), 0);
+      const tax = 0;
+      const shipping = 0;
+      const total = subtotal + tax + shipping;
+
+      // Generate order number
+      const orderCount = await prisma.order.count({
+        where: { companyId }
+      });
+      const orderNumber = `ORD-${Date.now().toString(36).toUpperCase()}-${(orderCount + 1).toString().padStart(4, '0')}`;
+
+      // Collect images
+      const allCustomerImages = [...additionalImages];
+      items.forEach(item => {
+        if (item.image && !allCustomerImages.includes(item.image)) {
+          allCustomerImages.push(item.image);
+        }
+      });
+
+      logger.info(`[ORDER CREATION] Creating order with partial data:`, {
+        orderNumber,
+        customerName,
+        customerPhone,
+        itemsCount: items.length,
+        total
+      });
+
+      const order = await prisma.order.create({
+        data: {
+          companyId,
+          orderNumber,
+          customerName,
+          customerPhone,
+          customerAddress,
+          items: JSON.stringify(items),
+          customerImages: allCustomerImages.length > 0 ? JSON.stringify(allCustomerImages) : null,
+          subtotal,
+          tax,
+          shipping,
+          total,
+          channelType,
+          userIdentifier: conversation.userIdentifier,
+          notes: `Ø·ÙØ¨ ÙÙ ${channelType} (Ø¨ÙØ§ÙØ§Øª Ø¬Ø²Ø¦ÙØ©)`,
+          status: 'PENDING',
+          confirmedAt: new Date(),
+        }
+      });
+
+      // Link conversation to order
+      await prisma.conversation.update({
+        where: { id: conversationId },
+        data: { orderId: order.id }
+      });
+
+      logger.info(`[ORDER CREATION] Order created with partial data: ${order.orderNumber} (ID: ${order.id})`);
+
+      return order;
+    } catch (error) {
+      logger.error('Error creating order with partial data:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Send order confirmation message to customer
+   */
+  async sendOrderConfirmation(companyId, conversationId, order, channelType) {
+    try {
+      const conversation = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+      });
+
+      if (!conversation) {
+        return;
+      }
+
+      const items = typeof order.items === 'string' ? JSON.parse(order.items) : order.items;
+      const itemsText = items.map(item => 
+        `â¢ ${item.name} (Ø§ÙÙÙÙØ©: ${item.quantity || 1} Ã ${order.currency || 'EGP'} ${item.price || 0})`
+      ).join('\n');
+
+      // Calculate subtotal and total for display
+      const subtotal = items.reduce((sum, item) => sum + (parseFloat(item.price) || 0) * (parseInt(item.quantity) || 1), 0);
+      const shippingAmount = parseFloat(order.shipping) || 0;
+      const taxAmount = parseFloat(order.tax) || 0;
+      const totalAmount = parseFloat(order.total) || subtotal + shippingAmount + taxAmount;
+      const currency = order.currency || 'EGP';
+
+      // Check if product image exists in items
+      const productImage = items.length > 0 && items[0].image ? items[0].image : null;
+
+      let confirmationMessage = `â **ØªÙ ØªØ£ÙÙØ¯ Ø·ÙØ¨Ù Ø¨ÙØ¬Ø§Ø­!**
+
+ð **Ø±ÙÙ Ø§ÙØ·ÙØ¨:** ${order.orderNumber}
+
+ð¦ **Ø§ÙÙÙØªØ¬Ø§Øª:**
+${itemsText}
+
+ð° **Ø§ÙØ¥Ø¬ÙØ§ÙÙ:**
+- Ø§ÙÙØ¨ÙØº: ${currency} ${subtotal.toFixed(2)}
+${shippingAmount > 0 ? `- Ø§ÙØ´Ø­Ù: ${currency} ${shippingAmount.toFixed(2)}` : '- Ø§ÙØ´Ø­Ù: Ø³ÙØªÙ ØªØ£ÙÙØ¯Ù ÙØ§Ø­ÙØ§Ù'}
+${taxAmount > 0 ? `- Ø§ÙØ¶Ø±ÙØ¨Ø©: ${currency} ${taxAmount.toFixed(2)}` : ''}
+- **Ø§ÙØ¥Ø¬ÙØ§ÙÙ Ø§ÙÙÙØ§Ø¦Ù: ${currency} ${totalAmount.toFixed(2)}**
+
+ð¤ **Ø¨ÙØ§ÙØ§Øª Ø§ÙØ¹ÙÙÙ:**
+- Ø§ÙØ§Ø³Ù: ${order.customerName || 'ØºÙØ± ÙØ­Ø¯Ø¯'}
+- Ø§ÙÙØ§ØªÙ: ${order.customerPhone}
+${order.customerAddress ? `- Ø§ÙØ¹ÙÙØ§Ù: ${order.customerAddress}` : ''}`;
+
+      // Add product image info if available
+      if (productImage) {
+        confirmationMessage += `\n\nð· **ØµÙØ±Ø© Ø§ÙÙÙØªØ¬:** ØªÙ Ø¥Ø±ÙØ§Ù ØµÙØ±Ø© Ø§ÙÙÙØªØ¬ ÙØ¹ Ø§ÙØ·ÙØ¨.`;
+      }
+
+      confirmationMessage += `\n\nâ¨ Ø³ÙØªÙ Ø§ÙØªÙØ§ØµÙ ÙØ¹Ù ÙØ±ÙØ¨Ø§Ù ÙØªØ£ÙÙØ¯ Ø§ÙØ´Ø­Ù ÙØ§ÙØ¯ÙØ¹. Ø´ÙØ±Ø§Ù ÙØ«ÙØªÙ Ø¨ÙØ§!`;
+
+      // Save confirmation message to conversation
+      await prisma.message.create({
+        data: {
+          conversationId,
+          role: 'ASSISTANT',
+          content: confirmationMessage,
+          metadata: JSON.stringify({ type: 'order_confirmation', orderId: order.id })
+        }
+      });
+
+      // Don't send directly - let whatsapp/facebook services handle it via response.message
+      logger.info(`Order confirmation prepared for order ${order.orderNumber}`);
+    } catch (error) {
+      logger.error('Error sending order confirmation:', error);
+    }
+  }
+
+  /**
+   * Clear client cache for a company
+   */
+  clearClientCache(companyId) {
+    for (const [key] of this.clients) {
+      if (key.startsWith(`${companyId}:`)) {
+        this.clients.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Extract lead info from conversation (for service-based companies)
+   * This is simpler than order extraction - only needs name and phone
+   */
+  async extractLeadInfo(company, conversationId) {
+    try {
+      const client = this.getClient(company);
+      
+      // Get recent conversation messages (avoid stale leads)
+      const messages = await this.getRecentMessagesForExtraction(conversationId, 90);
+
+      if (messages.length === 0) {
+        return null;
+      }
+
+      const conversationText = messages.map(m => 
+        `${m.role === 'USER' ? 'Ø§ÙØ¹ÙÙÙ' : 'Ø§ÙØ¨ÙØª'}: ${m.content}`
+      ).join('\n');
+
+      const extractionPrompt = `ÙÙ Ø§ÙÙØ­Ø§Ø¯Ø«Ø© Ø§ÙØªØ§ÙÙØ©Ø Ø§Ø³ØªØ®Ø±Ø¬ Ø¨ÙØ§ÙØ§Øª Ø§ÙØ¹ÙÙÙ Ø§ÙÙÙØªÙ Ø¨Ø§ÙØ®Ø¯ÙØ©.
+Ø£Ø¬Ø¨ Ø¨ØµÙØºØ© JSON ÙÙØ· Ø¨Ø¯ÙÙ Ø£Ù ÙØµ Ø¥Ø¶Ø§ÙÙ.
+
+ÙÙØ§Ø¹Ø¯:
+1. hasCompleteLead = true ÙÙØ· Ø¥Ø°Ø§ ØªÙÙØ±Øª Ø§ÙØ¨ÙØ§ÙØ§Øª Ø§ÙØªØ§ÙÙØ©:
+   - Ø§Ø³Ù Ø§ÙØ¹ÙÙÙ (Ø­ØªÙ ÙÙ Ø§Ø³Ù Ø£ÙÙ ÙÙØ·)
+   - Ø±ÙÙ ÙØ§ØªÙ ØµØ§ÙØ­ (ÙØµØ±Ù: ÙØ¨Ø¯Ø£ Ø¨Ù 01 ÙÙØªÙÙÙ ÙÙ 11 Ø±ÙÙ)
+
+2. Ø§Ø³ØªØ®Ø±Ø¬ Ø§ÙØ¨ÙØ§ÙØ§Øª Ø¨Ø¯ÙØ©:
+   - Ø§ÙØ§Ø³Ù: Ø£Ù Ø§Ø³Ù Ø°ÙØ±Ù Ø§ÙØ¹ÙÙÙ
+   - Ø±ÙÙ Ø§ÙÙØ§ØªÙ: ÙØ¬Ø¨ Ø£Ù ÙÙÙÙ ÙØ§ÙÙ (ÙØ«Ù: 01113988835)
+
+3. ÙØ§ ØªØªØ·ÙØ¨ Ø¹ÙÙØ§Ù Ø£Ù ÙÙØªØ¬Ø§Øª - ÙØ°Ø§ Ø·ÙØ¨ Ø§Ø³ØªÙØ³Ø§Ø± ÙÙØ·
+
+Ø§ÙÙØ­Ø§Ø¯Ø«Ø©:
+${conversationText}
+
+Ø£Ø¬Ø¨ Ø¨Ù JSON:
+{
+  "hasCompleteLead": true/false,
+  "customerName": "Ø§Ø³Ù Ø§ÙØ¹ÙÙÙ",
+  "customerPhone": "Ø±ÙÙ Ø§ÙÙØ§ØªÙ",
+  "notes": "ÙÙØ§Ø­Ø¸Ø§Øª Ø¥Ø¶Ø§ÙÙØ© ÙÙ Ø§ÙÙØ­Ø§Ø¯Ø«Ø©",
+  "missingFields": ["Ø§ÙØ­ÙÙÙ Ø§ÙÙØ§ÙØµØ©"]
+}`;
+
+      const response = await client.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: [
+          {
+            role: 'system',
+            content: 'Ø£ÙØª ÙØ³Ø§Ø¹Ø¯ ÙØ§Ø³ØªØ®Ø±Ø§Ø¬ Ø¨ÙØ§ÙØ§Øª Ø§ÙØ¹ÙÙØ§Ø¡ Ø§ÙÙØ­ØªÙÙÙÙ ÙÙ Ø§ÙÙØ­Ø§Ø¯Ø«Ø§Øª. Ø£Ø¬Ø¨ Ø¨Ù JSON ØµØ§ÙØ­ ÙÙØ·.'
+          },
+          {
+            role: 'user',
+            content: extractionPrompt
+          }
+        ],
+        temperature: 0.1,
+        max_tokens: 500,
+      });
+
+      const responseText = response.choices[0]?.message?.content || '{}';
+      
+      // Clean and parse JSON
+      let cleanJson = responseText.trim();
+      if (cleanJson.startsWith('```')) {
+        cleanJson = cleanJson.replace(/```json?\n?/g, '').replace(/```$/g, '').trim();
+      }
+      
+      const leadInfo = JSON.parse(cleanJson);
+
+      // Validate phone number
+      const hasValidPhone = leadInfo.customerPhone && 
+                           /^01[0125][0-9]{8}$/.test(leadInfo.customerPhone.replace(/\s/g, ''));
+      
+      const hasName = leadInfo.customerName && leadInfo.customerName.length > 1;
+
+      if (!hasValidPhone) {
+        logger.warn(`Lead: Invalid or missing phone number: ${leadInfo.customerPhone}`);
+        leadInfo.hasCompleteLead = false;
+        leadInfo.missingFields = leadInfo.missingFields || [];
+        if (!leadInfo.missingFields.includes('Ø±ÙÙ Ø§ÙÙÙØ¨Ø§ÙÙ')) {
+          leadInfo.missingFields.push('Ø±ÙÙ Ø§ÙÙÙØ¨Ø§ÙÙ');
+        }
+      }
+
+      if (!hasName) {
+        logger.warn(`Lead: Missing customer name`);
+        leadInfo.hasCompleteLead = false;
+        leadInfo.missingFields = leadInfo.missingFields || [];
+        if (!leadInfo.missingFields.includes('Ø§ÙØ§Ø³Ù')) {
+          leadInfo.missingFields.push('Ø§ÙØ§Ø³Ù');
+        }
+      }
+
+      // If complete, clean the phone number
+      if (leadInfo.hasCompleteLead && hasValidPhone && hasName) {
+        leadInfo.customerPhone = leadInfo.customerPhone.replace(/\s/g, '');
+        logger.info(`Lead info complete: ${leadInfo.customerName} - ${leadInfo.customerPhone}`);
+        return leadInfo;
+      }
+
+      logger.warn(`Lead info incomplete. Missing: ${leadInfo.missingFields?.join(', ') || 'unknown'}`);
+      return leadInfo;
+    } catch (error) {
+      logger.error('Error extracting lead info:', error);
+      return null;
+    }
+  }
+
+  /**
+   * Create lead/inquiry from conversation for service-based companies
+   * This creates a simplified order for lead tracking
+   */
+  async createLeadFromConversation(companyId, conversationId, channelType) {
+    try {
+      const company = await prisma.company.findUnique({
+        where: { id: companyId },
+      });
+
+      if (!company) {
+        throw new Error('Company not found');
+      }
+
+      // Extract lead information
+      logger.info(`Attempting to extract lead info for conversation ${conversationId}`);
+      const leadInfo = await this.extractLeadInfo(company, conversationId);
+
+      if (!leadInfo) {
+        logger.warn(`Failed to extract lead info for conversation ${conversationId}`);
+        return null;
+      }
+
+      // Only proceed if lead is complete
+      if (!leadInfo.hasCompleteLead) {
+        logger.warn(`Lead info incomplete for conversation ${conversationId}. Missing: ${leadInfo.missingFields?.join(', ')}`);
+        return {
+          incomplete: true,
+          missingFields: leadInfo.missingFields || [],
+          extractedData: {
+            name: leadInfo.customerName,
+            phone: leadInfo.customerPhone
+          }
+        };
+      }
+
+      // Get conversation
+      const conversation = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+      });
+
+      if (!conversation) {
+        throw new Error('Conversation not found');
+      }
+
+      // Check for recent lead to avoid duplicates
+      const recentLead = await prisma.order.findFirst({
+        where: {
+          conversations: { some: { id: conversationId } },
+          createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) } // Last 10 minutes
+        }
+      });
+
+      if (recentLead) {
+        logger.info(`Recent lead ${recentLead.orderNumber} already exists for conversation ${conversationId}`);
+        return recentLead;
+      }
+
+      // Generate lead number
+      const leadCount = await prisma.order.count({
+        where: { companyId }
+      });
+      const orderNumber = `LEAD-${Date.now().toString(36).toUpperCase()}-${(leadCount + 1).toString().padStart(4, '0')}`;
+
+      // Create lead as order
+      const lead = await prisma.order.create({
+        data: {
+          companyId,
+          orderNumber,
+          customerName: leadInfo.customerName,
+          customerPhone: leadInfo.customerPhone,
+          customerEmail: null,
+          customerAddress: null,
+          items: JSON.stringify([{
+            name: 'Ø·ÙØ¨ Ø§Ø³ØªÙØ³Ø§Ø± - ÙÙØ¸Ù AI Ø§ÙØ°ÙÙ',
+            quantity: 1,
+            price: 0
+          }]),
+          subtotal: 0,
+          tax: 0,
+          shipping: 0,
+          total: 0,
+          channelType,
+          userIdentifier: conversation.userIdentifier,
+          notes: leadInfo.notes || `Ø¹ÙÙÙ ÙØ­ØªÙÙ ÙÙ ${channelType} - ÙÙØªÙ Ø¨Ø®Ø¯ÙØ© ÙÙØ¸Ù AI Ø§ÙØ°ÙÙ`,
+          status: 'PENDING',
+          confirmedAt: new Date(),
+        }
+      });
+
+      // Link conversation to lead
+      await prisma.conversation.update({
+        where: { id: conversationId },
+        data: { orderId: lead.id }
+      });
+
+      logger.info(`Lead created: ${orderNumber} for conversation ${conversationId}`);
+      logger.info(`Lead details: ${leadInfo.customerName} - ${leadInfo.customerPhone}`);
+
+      return lead;
+    } catch (error) {
+      logger.error('Error creating lead from conversation:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Send lead confirmation message to customer
+   */
+  async sendLeadConfirmation(companyId, conversationId, lead, channelType) {
+    try {
+      const conversation = await prisma.conversation.findUnique({
+        where: { id: conversationId },
+      });
+
+      if (!conversation) {
+        return;
+      }
+
+      const confirmationMessage = `â ØªÙ Ø§Ø³ØªÙØ§Ù Ø¨ÙØ§ÙØ§ØªÙ Ø¨ÙØ¬Ø§Ø­!
+
+ð Ø´ÙØ±Ø§Ù ÙØ§ÙØªÙØ§ÙÙ Ø¨Ø®Ø¯ÙØ© ÙÙØ¸Ù AI Ø§ÙØ°ÙÙ!
+
+ð Ø¨ÙØ§ÙØ§ØªÙ:
+ð¤ Ø§ÙØ§Ø³Ù: ${lead.customerName}
+âï¸ Ø§ÙÙÙØ¨Ø§ÙÙ: ${lead.customerPhone}
+
+ð ÙØ±ÙÙÙØ§ ÙÙØªÙØ§ØµÙ ÙØ¹Ø§Ù ÙØ±ÙØ¨Ø§Ù Ø¬Ø¯Ø§Ù ÙÙØ³Ø§Ø¹Ø¯ØªÙ ÙÙ:
+- Ø´Ø±Ø­ ÙÙÙØ²Ø§Øª Ø§ÙÙØ¸Ø§Ù
+- Ø§ÙÙØ³Ø§Ø¹Ø¯Ø© ÙÙ Ø¥ÙØ´Ø§Ø¡ Ø­Ø³Ø§Ø¨Ù
+- Ø§ÙØ¥Ø¬Ø§Ø¨Ø© Ø¹ÙÙ Ø£Ù Ø§Ø³ØªÙØ³Ø§Ø±Ø§Øª
+
+ð¡ ÙÙ Ø§ÙØ§ÙØªØ¸Ø§Ø±Ø ØªÙØ¯Ø± ØªØ²ÙØ± ÙÙÙØ¹ÙØ§ ÙØªØ¨Ø¯Ø£ ØªØ¬Ø±Ø¨ØªÙ Ø§ÙÙØ¬Ø§ÙÙØ©:
+ð https://workflow.anmka.com
+
+Ø´ÙØ±Ø§Ù ÙØ«ÙØªÙ! ð`;
+
+      // Save confirmation message to conversation
+      await prisma.message.create({
+        data: {
+          conversationId,
+          role: 'ASSISTANT',
+          content: confirmationMessage,
+          metadata: JSON.stringify({ type: 'lead_confirmation', leadId: lead.id })
+        }
+      });
+
+      // Don't send directly - let whatsapp/facebook services handle it via response.message
+      logger.info(`Lead confirmation prepared for lead ${lead.orderNumber}`);
+    } catch (error) {
+      logger.error('Error sending lead confirmation:', error);
+    }
+  }
+
+  /**
+   * Check if company is a service-based sales company (for lead collection)
+   */
+  isServiceSalesCompany(company) {
+    return company.businessType === 'services' && company.botGoalType === 'sales';
+  }
+
+  /**
+   * Check if message is asking about off-topic services (for service-sales companies)
+   * Returns true if the message should be ignored
+   */
+  isOffTopicMessage(message) {
+    const lowerMessage = message.toLowerCase().trim();
+    
+    // Keywords that indicate off-topic requests
+    const offTopicKeywords = [
+      // ÙØªØ¬Ø± Ø¥ÙÙØªØ±ÙÙÙ
+      'ÙØªØ¬Ø± Ø§ÙÙØªØ±ÙÙÙ',
+      'ÙØªØ¬Ø± Ø¥ÙÙØªØ±ÙÙÙ',
+      'Ø§ÙØ´Ø§Ø¡ ÙØªØ¬Ø±',
+      'Ø¥ÙØ´Ø§Ø¡ ÙØªØ¬Ø±',
+      'Ø¹ÙÙ ÙØªØ¬Ø±',
+      'ØªØµÙÙÙ ÙØªØ¬Ø±',
+      'ecommerce',
+      'e-commerce',
+      'online store',
+      'shopify',
+      'woocommerce store',
+      
+      // ÙÙØµØ© ØªØ¹ÙÙÙÙØ©
+      'ÙÙØµØ© ØªØ¹ÙÙÙÙØ©',
+      'ÙÙØµÙ ØªØ¹ÙÙÙÙÙ',
+      'Ø§ÙØ´Ø§Ø¡ ÙÙØµØ©',
+      'Ø¥ÙØ´Ø§Ø¡ ÙÙØµØ©',
+      'ÙÙØ±Ø³Ø§Øª',
+      'Ø¯ÙØ±Ø§Øª ØªØ¯Ø±ÙØ¨ÙØ©',
+      'lms',
+      'learning platform',
+      
+      // ØªØµÙÙÙ ÙÙØ§ÙØ¹
+      'ØªØµÙÙÙ ÙÙÙØ¹',
+      'Ø§ÙØ´Ø§Ø¡ ÙÙÙØ¹',
+      'Ø¥ÙØ´Ø§Ø¡ ÙÙÙØ¹',
+      'Ø¨Ø±ÙØ¬Ø© ÙÙÙØ¹',
+      'website design',
+      'web development',
+      
+      // ØªØ·Ø¨ÙÙØ§Øª
+      'ØªØ·Ø¨ÙÙ ÙÙØ¨Ø§ÙÙ',
+      'ØªØ·Ø¨ÙÙ Ø§ÙØ¯Ø±ÙÙØ¯',
+      'ØªØ·Ø¨ÙÙ Ø§ÙÙÙÙ',
+      'mobile app',
+      'android app',
+      'ios app',
+      
+      // ØªØµÙÙÙ Ø¬Ø±Ø§ÙÙÙ
+      'ØªØµÙÙÙ Ø¬Ø±Ø§ÙÙÙ',
+      'ØªØµÙÙÙ ÙÙØ¬Ù',
+      'ØªØµÙÙÙ Ø´Ø¹Ø§Ø±',
+      'graphic design',
+      'logo design',
+      
+      // Ø³ÙØ´ÙØ§Ù ÙÙØ¯ÙØ§
+      'Ø¥Ø¯Ø§Ø±Ø© ØµÙØ­Ø§Øª',
+      'Ø§Ø¯Ø§Ø±Ø© ØµÙØ­Ø§Øª',
+      'Ø§Ø¹ÙØ§ÙØ§Øª ÙÙÙÙØ©',
+      'Ø¥Ø¹ÙØ§ÙØ§Øª ÙÙÙÙØ©',
+      'Ø³ÙØ´ÙØ§Ù ÙÙØ¯ÙØ§',
+      'social media management',
+      'facebook ads',
+      'google ads',
+      
+      // SEO
+      'ØªØ­Ø³ÙÙ ÙØ­Ø±ÙØ§Øª Ø§ÙØ¨Ø­Ø«',
+      'seo',
+      'search engine',
+    ];
+    
+    // Check if message contains any off-topic keywords
+    for (const keyword of offTopicKeywords) {
+      if (lowerMessage.includes(keyword)) {
+        return true;
+      }
+    }
+    
+    // Pattern matching for "ØªÙØ§ØµÙÙ X" where X is an off-topic service
+    const offTopicPatterns = [
+      /ØªÙØ§ØµÙÙ\s*(Ø§ÙØ´Ø§Ø¡|Ø¥ÙØ´Ø§Ø¡|Ø¹ÙÙ|ØªØµÙÙÙ)\s*(ÙØªØ¬Ø±|ÙÙØµØ©|ÙÙØµÙ|ÙÙÙØ¹|ØªØ·Ø¨ÙÙ)/i,
+      /Ø¹Ø§ÙØ²\s*(ÙØªØ¬Ø±|ÙÙØµØ©|ÙÙØµÙ|ÙÙÙØ¹|ØªØ·Ø¨ÙÙ)/i,
+      /ÙØ­ØªØ§Ø¬\s*(ÙØªØ¬Ø±|ÙÙØµØ©|ÙÙØµÙ|ÙÙÙØ¹|ØªØ·Ø¨ÙÙ)/i,
+      /(Ø§Ø³Ø¹Ø§Ø±|Ø£Ø³Ø¹Ø§Ø±|Ø³Ø¹Ø±)\s*(ÙØªØ¬Ø±|ÙÙØµØ©|ÙÙØµÙ|ÙÙÙØ¹|ØªØ·Ø¨ÙÙ)/i,
+    ];
+    
+    for (const pattern of offTopicPatterns) {
+      if (pattern.test(lowerMessage)) {
+        return true;
+      }
+    }
+    
+    return false;
+  }
+}
+
+// Export singleton instance
+export const aiService = new AIService();
+
+

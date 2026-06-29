@@ -1,0 +1,56 @@
+{
+  "name": "saas-chatbot-backend",
+  "version": "1.0.0",
+  "description": "Production-grade SaaS AI Chatbot Platform Backend",
+  "main": "src/server.js",
+  "type": "module",
+  "scripts": {
+    "dev": "nodemon src/server.js",
+    "dev:embedded": "node scripts/start-backend-only.mjs",
+    "dev:stack": "node scripts/dev-stack.mjs",
+    "start": "node src/server.js",
+    "db:generate": "prisma generate",
+    "db:push": "prisma db push",
+    "db:migrate": "prisma migrate dev",
+    "db:studio": "prisma studio",
+    "db:seed": "node prisma/seed.js",
+    "db:seed-demo-accounts": "node scripts/seed-demo-accounts.mjs",
+    "admin:ensure": "node scripts/ensure-super-admin.mjs"
+  },
+  "dependencies": {
+    "@prisma/client": "^5.7.0",
+    "axios": "^1.13.2",
+    "bcryptjs": "^2.4.3",
+    "compression": "^1.7.4",
+    "cookie-parser": "^1.4.6",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "express-rate-limit": "^7.1.5",
+    "express-validator": "^7.0.1",
+    "helmet": "^7.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "mammoth": "^1.11.0",
+    "multer": "^1.4.5-lts.1",
+    "nodemailer": "^7.0.11",
+    "openai": "^4.24.1",
+    "pdf-parse": "^2.4.5",
+    "qrcode-terminal": "^0.12.0",
+    "sharp": "^0.33.1",
+    "socket.io": "^4.7.2",
+    "uuid": "^9.0.1",
+    "web-push": "^3.6.7",
+    "whatsapp-web.js": "^1.34.6",
+    "winston": "^3.11.0",
+    "ws": "^8.21.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "mysql-memory-server": "^1.14.1",
+    "nodemon": "^3.0.2",
+    "prisma": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

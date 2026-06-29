@@ -1,0 +1,19 @@
+# MySQL for local development — run: docker compose up -d
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: saas-chatbot-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: saas_chatbot
+      MYSQL_USER: saas_local
+      MYSQL_PASSWORD: saas_local_dev
+      MYSQL_ROOT_PASSWORD: rootlocal_dev
+    ports:
+      - "3306:3306"
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --default-authentication-plugin=mysql_native_password
+    volumes:
+      - saas_chatbot_mysql_data:/var/lib/mysql
+
+volumes:
+  saas_chatbot_mysql_data:

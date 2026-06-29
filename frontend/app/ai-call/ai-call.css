@@ -1,0 +1,171 @@
+/* Scoped to Nova page only — never touch html/body globally */
+.ai-call-root {
+  position: fixed;
+  inset: 0;
+  z-index: 9990;
+  width: 100vw;
+  height: 100dvh;
+  min-width: 100vw;
+  min-height: 100dvh;
+  max-width: none !important;
+  overflow: hidden;
+  background: #030014;
+}
+
+.ai-call-root canvas.ai-call-canvas {
+  position: fixed !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  min-width: 100vw !important;
+  min-height: 100dvh !important;
+  max-width: none !important;
+  z-index: 0;
+  pointer-events: none;
+  display: block;
+}
+
+.ai-call-root .ai-call-grid {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 1px);
+  background-size: 32px 32px;
+  z-index: 1;
+}
+
+.ai-call-root .ai-call-vignette {
+  background: radial-gradient(
+    ellipse 120% 100% at 50% 45%,
+    transparent 35%,
+    rgba(3, 0, 20, 0.4) 100%
+  );
+  z-index: 2;
+}
+
+.ai-call-root .ai-call-screen-glow {
+  background: radial-gradient(
+    ellipse 160% 120% at 50% 42%,
+    rgba(99, 102, 241, 0.24) 0%,
+    rgba(59, 130, 246, 0.1) 50%,
+    rgba(3, 0, 20, 0.85) 100%
+  );
+  z-index: 3;
+}
+
+.ai-call-root .ai-call-ui {
+  position: relative;
+  z-index: 10;
+  width: 100%;
+  height: 100%;
+  max-width: none !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 1.5rem 1.5rem 2.5rem;
+  gap: 1.5rem;
+}
+
+.ai-call-root .ai-call-brand {
+  position: absolute;
+  left: 50%;
+  top: 38%;
+  transform: translate(-50%, -100%);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
+  pointer-events: none;
+  max-width: min(88vw, 220px);
+}
+
+.ai-call-root .ai-call-brand-logo-wrap {
+  width: 4.5rem;
+  height: 4.5rem;
+  border-radius: 1.25rem;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(12px);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.04),
+    0 12px 40px rgba(99, 102, 241, 0.18);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ai-call-root .ai-call-brand-logo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ai-call-root .ai-call-brand-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.75rem;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.92);
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.35), rgba(139, 92, 246, 0.25));
+}
+
+.ai-call-root .ai-call-brand-name {
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.82);
+  text-align: center;
+  line-height: 1.35;
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.45);
+}
+
+/* إخفاء شعار المتجر فقط أثناء popup التأكيد */
+.ai-call-root.ai-call-order-modal-open .ai-call-brand {
+  display: none !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+.ai-call-root .ai-call-order-toast {
+  position: absolute;
+  left: 50%;
+  bottom: calc(2.5rem + 7.5rem);
+  transform: translateX(-50%);
+  z-index: 12;
+  max-width: min(92vw, 360px);
+  padding: 0.85rem 1.1rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  background: rgba(6, 78, 59, 0.45);
+  backdrop-filter: blur(14px);
+  text-align: center;
+  animation: ai-call-order-in 0.35s ease-out;
+}
+
+.ai-call-root .ai-call-order-toast p {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: rgba(209, 250, 229, 0.95);
+}
+
+@keyframes ai-call-order-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+.ai-call-root .tsqd-parent-container,
+.ai-call-root .tsqd-open-btn-container,
+.ai-call-root .tsqd-transitions-container {
+  display: none !important;
+}

@@ -1,0 +1,468 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 222.2 84% 4.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 222.2 84% 4.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222.2 84% 4.9%;
+    --primary: 221.2 83.2% 53.3%;
+    --primary-foreground: 210 40% 98%;
+    --secondary: 210 40% 96.1%;
+    --secondary-foreground: 222.2 47.4% 11.2%;
+    --muted: 210 40% 96.1%;
+    --muted-foreground: 215.4 16.3% 46.9%;
+    --accent: 210 40% 96.1%;
+    --accent-foreground: 222.2 47.4% 11.2%;
+    --destructive: 0 84.2% 60.2%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 214.3 31.8% 91.4%;
+    --input: 214.3 31.8% 91.4%;
+    --ring: 221.2 83.2% 53.3%;
+    --radius: 0.5rem;
+    /* Mobile-specific spacing */
+    --mobile-padding: 1rem;
+    --mobile-gap: 0.75rem;
+  }
+
+  .dark {
+    --background: 222.2 84% 4.9%;
+    --foreground: 210 40% 98%;
+    --card: 222.2 84% 4.9%;
+    --card-foreground: 210 40% 98%;
+    --popover: 222.2 84% 4.9%;
+    --popover-foreground: 210 40% 98%;
+    --primary: 217.2 91.2% 59.8%;
+    --primary-foreground: 222.2 47.4% 11.2%;
+    --secondary: 217.2 32.6% 17.5%;
+    --secondary-foreground: 210 40% 98%;
+    --muted: 217.2 32.6% 17.5%;
+    --muted-foreground: 215 20.2% 65.1%;
+    --accent: 217.2 32.6% 17.5%;
+    --accent-foreground: 210 40% 98%;
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 210 40% 98%;
+    --border: 217.2 32.6% 17.5%;
+    --input: 217.2 32.6% 17.5%;
+    --ring: 224.3 76.3% 48%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    /* Prevent horizontal scroll */
+    overflow-x: hidden;
+    /* Smooth scrolling */
+    scroll-behavior: smooth;
+  }
+  
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "rlig" 1, "calt" 1;
+    /* Better text rendering on mobile */
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    /* Prevent text size adjustment on mobile */
+    text-size-adjust: 100%;
+    -webkit-text-size-adjust: 100%;
+    /* Prevent horizontal overflow */
+    overflow-x: hidden;
+    width: 100%;
+    min-height: 100vh;
+    min-height: 100dvh; /* Dynamic viewport height for mobile */
+  }
+  
+  /* Better touch targets on mobile */
+  @media (max-width: 768px) {
+    button:not(.icon-only), 
+    [role="button"]:not(.icon-only) {
+      min-height: 44px;
+      padding-top: 0.625rem;
+      padding-bottom: 0.625rem;
+    }
+    
+    input, select, textarea {
+      min-height: 44px;
+      font-size: 16px !important; /* Prevent zoom on iOS */
+    }
+    
+    a {
+      padding: 0.25rem;
+    }
+  }
+  
+  /* RTL Support */
+  [dir="rtl"] body {
+    font-family: var(--font-cairo), var(--font-inter), sans-serif;
+  }
+  
+  [dir="ltr"] body {
+    font-family: var(--font-inter), sans-serif;
+  }
+  
+  /* RTL specific adjustments */
+  [dir="rtl"] .space-x-1 > :not([hidden]) ~ :not([hidden]) {
+    --tw-space-x-reverse: 1;
+  }
+  [dir="rtl"] .space-x-2 > :not([hidden]) ~ :not([hidden]) {
+    --tw-space-x-reverse: 1;
+  }
+  [dir="rtl"] .space-x-3 > :not([hidden]) ~ :not([hidden]) {
+    --tw-space-x-reverse: 1;
+  }
+  [dir="rtl"] .space-x-4 > :not([hidden]) ~ :not([hidden]) {
+    --tw-space-x-reverse: 1;
+  }
+  
+  /* RTL margin adjustments */
+  [dir="rtl"] .mr-1 { margin-right: 0; margin-left: 0.25rem; }
+  [dir="rtl"] .mr-2 { margin-right: 0; margin-left: 0.5rem; }
+  [dir="rtl"] .mr-3 { margin-right: 0; margin-left: 0.75rem; }
+  [dir="rtl"] .mr-4 { margin-right: 0; margin-left: 1rem; }
+  [dir="rtl"] .ml-1 { margin-left: 0; margin-right: 0.25rem; }
+  [dir="rtl"] .ml-2 { margin-left: 0; margin-right: 0.5rem; }
+  [dir="rtl"] .ml-3 { margin-left: 0; margin-right: 0.75rem; }
+  [dir="rtl"] .ml-4 { margin-left: 0; margin-right: 1rem; }
+  
+  /* RTL padding adjustments */
+  [dir="rtl"] .pr-1 { padding-right: 0; padding-left: 0.25rem; }
+  [dir="rtl"] .pr-2 { padding-right: 0; padding-left: 0.5rem; }
+  [dir="rtl"] .pr-3 { padding-right: 0; padding-left: 0.75rem; }
+  [dir="rtl"] .pr-4 { padding-right: 0; padding-left: 1rem; }
+  [dir="rtl"] .pl-1 { padding-left: 0; padding-right: 0.25rem; }
+  [dir="rtl"] .pl-2 { padding-left: 0; padding-right: 0.5rem; }
+  [dir="rtl"] .pl-3 { padding-left: 0; padding-right: 0.75rem; }
+  [dir="rtl"] .pl-4 { padding-left: 0; padding-right: 1rem; }
+  
+  /* RTL text alignment */
+  [dir="rtl"] .text-left { text-align: right; }
+  [dir="rtl"] .text-right { text-align: left; }
+  
+  /* RTL flex row reverse */
+  [dir="rtl"] .flex-row { flex-direction: row-reverse; }
+  [dir="rtl"] .flex-row-normal { flex-direction: row;   }
+}
+
+canvas.ai-call-canvas {
+  max-width: none !important;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+/* Thinner scrollbar on mobile */
+@media (max-width: 768px) {
+  ::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-muted;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply bg-muted-foreground/30 rounded-full;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-muted-foreground/50;
+}
+
+/* Animation classes */
+.animate-in {
+  animation: fadeIn 0.2s ease-out;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Chat bubble styles */
+.chat-bubble {
+  @apply relative px-4 py-2 rounded-2xl max-w-[80%];
+}
+
+@media (max-width: 640px) {
+  .chat-bubble {
+    @apply max-w-[90%] px-3 py-2;
+  }
+}
+
+.chat-bubble-user {
+  @apply bg-primary text-primary-foreground rounded-br-md;
+}
+
+.chat-bubble-assistant {
+  @apply bg-muted text-foreground rounded-bl-md;
+}
+
+/* Loading dots animation */
+.loading-dots span {
+  animation: loadingDots 1.4s infinite ease-in-out both;
+}
+
+.loading-dots span:nth-child(1) { animation-delay: -0.32s; }
+.loading-dots span:nth-child(2) { animation-delay: -0.16s; }
+
+@keyframes loadingDots {
+  0%, 80%, 100% {
+    transform: scale(0);
+  }
+  40% {
+    transform: scale(1);
+  }
+}
+
+/* ===== Mobile Responsive Utilities ===== */
+
+/* Responsive padding */
+@layer utilities {
+  .mobile-padding {
+    @apply px-4 py-3;
+  }
+  
+  @media (min-width: 768px) {
+    .mobile-padding {
+      @apply px-6 py-4;
+    }
+  }
+}
+
+/* Mobile-optimized modal */
+@layer components {
+  .mobile-modal {
+    @apply fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-sm;
+  }
+  
+  .mobile-modal-content {
+    @apply w-full sm:max-w-lg bg-slate-900 border-slate-700 rounded-t-2xl sm:rounded-2xl max-h-[90vh] sm:max-h-[85vh] overflow-hidden;
+  }
+  
+  /* Mobile card with better spacing */
+  .mobile-card {
+    @apply bg-slate-900/50 border-slate-800 rounded-xl overflow-hidden;
+  }
+  
+  .mobile-card-content {
+    @apply p-3 sm:p-4 md:p-6;
+  }
+  
+  /* Mobile grid system */
+  .mobile-grid-2 {
+    @apply grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4;
+  }
+  
+  .mobile-grid-3 {
+    @apply grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 md:gap-6;
+  }
+  
+  .mobile-grid-4 {
+    @apply grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-4;
+  }
+  
+  /* Mobile stats grid */
+  .mobile-stats-grid {
+    @apply grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3 sm:gap-4;
+  }
+  
+  /* Mobile button group */
+  .mobile-button-group {
+    @apply flex flex-wrap gap-2;
+  }
+  
+  /* Mobile-friendly table replacement */
+  .mobile-list-item {
+    @apply p-3 sm:p-4 border-b border-slate-800 last:border-b-0 hover:bg-slate-800/50 transition-colors;
+  }
+  
+  /* Mobile action bar */
+  .mobile-action-bar {
+    @apply flex flex-col sm:flex-row gap-3 sm:gap-4 justify-between items-stretch sm:items-center;
+  }
+  
+  /* Mobile form layout */
+  .mobile-form-row {
+    @apply flex flex-col sm:flex-row gap-3 sm:gap-4;
+  }
+  
+  .mobile-form-row > * {
+    @apply flex-1;
+  }
+  
+  /* Mobile text sizes */
+  .mobile-heading {
+    @apply text-xl sm:text-2xl md:text-3xl font-bold;
+  }
+  
+  .mobile-subheading {
+    @apply text-lg sm:text-xl font-semibold;
+  }
+  
+  .mobile-text {
+    @apply text-sm sm:text-base;
+  }
+  
+  .mobile-text-sm {
+    @apply text-xs sm:text-sm;
+  }
+  
+  /* Safe area for notched devices */
+  .safe-area-top {
+    padding-top: env(safe-area-inset-top);
+  }
+  
+  .safe-area-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  
+  .safe-area-left {
+    padding-left: env(safe-area-inset-left);
+  }
+  
+  .safe-area-right {
+    padding-right: env(safe-area-inset-right);
+  }
+}
+
+/* Touch-friendly interactions */
+@media (hover: none) and (pointer: coarse) {
+  /* Remove hover effects on touch devices */
+  .hover\:bg-slate-800:hover {
+    background-color: transparent;
+  }
+  
+  /* Add active states instead */
+  .hover\:bg-slate-800:active {
+    @apply bg-slate-800;
+  }
+  
+  /* Better tap highlighting */
+  button, a, [role="button"] {
+    -webkit-tap-highlight-color: rgba(59, 130, 246, 0.2);
+  }
+}
+
+/* Hide scrollbar but keep functionality */
+.hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Mobile-optimized image handling */
+@layer utilities {
+  .mobile-image {
+    @apply w-full h-auto object-cover rounded-lg;
+    aspect-ratio: 16/9;
+  }
+  
+  .mobile-avatar {
+    @apply w-10 h-10 sm:w-12 sm:h-12 rounded-full object-cover;
+  }
+  
+  .mobile-thumbnail {
+    @apply w-12 h-12 sm:w-16 sm:h-16 rounded-lg object-cover;
+  }
+}
+
+/* Mobile navigation improvements */
+@layer components {
+  .mobile-nav-item {
+    @apply flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium transition-colors;
+  }
+  
+  .mobile-nav-item-active {
+    @apply bg-blue-600 text-white;
+  }
+  
+  .mobile-nav-item-inactive {
+    @apply text-gray-400 hover:text-white hover:bg-slate-800 active:bg-slate-700;
+  }
+}
+
+/* Responsive container improvements */
+@layer utilities {
+  .mobile-container {
+    @apply w-full px-4 sm:px-6 lg:px-8 mx-auto;
+    max-width: 100%;
+  }
+  
+  @media (min-width: 640px) {
+    .mobile-container {
+      max-width: 640px;
+    }
+  }
+  
+  @media (min-width: 768px) {
+    .mobile-container {
+      max-width: 768px;
+    }
+  }
+  
+  @media (min-width: 1024px) {
+    .mobile-container {
+      max-width: 1024px;
+    }
+  }
+  
+  @media (min-width: 1280px) {
+    .mobile-container {
+      max-width: 1280px;
+    }
+  }
+}
+
+/* Better focus states for accessibility */
+@layer base {
+  :focus-visible {
+    @apply outline-none ring-2 ring-blue-500 ring-offset-2 ring-offset-slate-900;
+  }
+}
+
+/* Prevent layout shift during loading */
+.skeleton {
+  @apply animate-pulse bg-slate-800 rounded;
+}
+
+/* Mobile-friendly spacing helpers */
+@layer utilities {
+  .gap-mobile {
+    @apply gap-3 sm:gap-4 md:gap-6;
+  }
+  
+  .p-mobile {
+    @apply p-3 sm:p-4 md:p-6;
+  }
+  
+  .px-mobile {
+    @apply px-3 sm:px-4 md:px-6;
+  }
+  
+  .py-mobile {
+    @apply py-3 sm:py-4 md:py-6;
+  }
+}
+
